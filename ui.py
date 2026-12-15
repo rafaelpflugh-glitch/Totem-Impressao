@@ -400,14 +400,31 @@ CLIENT_HTML = r"""<!DOCTYPE html>
       <div style="font-size:0.8rem; color:var(--muted); text-transform:uppercase; letter-spacing:0.05em;">Pague via Pix</div>
       <div class="summary-price" id="pixAmount" style="margin:4px 0 12px;">R$ 0,00</div>
 
-      <div class="qr-card" id="pixQrSvg"></div>
-      <div class="pix-code" id="pixCode"></div>
+      <div style="font-size:0.84rem; color:var(--muted); margin:0 0 14px; line-height:1.45;">
+        1. Toque em <strong>Copiar código Pix</strong><br/>
+        2. Abra o app do seu banco em <strong>Pix Copia e Cola</strong><br/>
+        3. Cole e confirme — a impressão sai na hora
+      </div>
 
-      <div style="display:grid; gap:9px;">
-        <button id="btnCopyPix" class="btn btn-primary" onclick="copyPix()">Copiar código Pix</button>
+      <div style="display:grid; gap:9px; margin-bottom:10px;">
+        <button id="btnCopyPix" class="btn btn-primary" onclick="copyPix()">Copiar código Pix (Copia e Cola)</button>
         <button id="btnMockPay" class="btn btn-accent hidden" onclick="simularPagamento()">
           Simular Pagamento (Modo Teste)
         </button>
+      </div>
+
+      <div class="pix-code" id="pixCode" style="margin-bottom:10px;"></div>
+
+      <details style="margin:6px 0 12px;">
+        <summary style="cursor:pointer; font-size:0.82rem; color:var(--muted); padding:6px;">
+          Outra pessoa vai pagar? Mostrar QR Code
+        </summary>
+        <div style="margin-top:10px;">
+          <div class="qr-card" id="pixQrSvg"></div>
+        </div>
+      </details>
+
+      <div style="display:grid; gap:9px;">
         <button class="btn btn-ghost" onclick="resetFlow()">Cancelar pedido</button>
       </div>
 

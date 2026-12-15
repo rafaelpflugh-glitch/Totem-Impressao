@@ -38,7 +38,7 @@ def find_ghostscript() -> Optional[str]:
     return None
 
 
-def _convert_pdf_to_pcl6(pdf_path: Path, dst_pcl: Path, duplex: bool) -> None:
+def _convert_pdf_to_ps(pdf_path: Path, dst_ps: Path) -> None:
     gs = find_ghostscript()
     if not gs:
         raise RuntimeError("Ghostscript nao encontrado no sistema.")
@@ -48,45 +48,60 @@ def _convert_pdf_to_pcl6(pdf_path: Path, dst_pcl: Path, duplex: bool) -> None:
         "-dNOPAUSE",
         "-dBATCH",
         "-dSAFER",
-        "-sDEVICE=pxlmono",
-        "-r300",
+        "-sDEVICE=ps2write",
+        "-r600",
+        "-sColorConversionStrategy=Gray",
+        "-dProcessColorModel=/DeviceGray",
+        "-dDownsampleColorImages=false",
+        "-dDownsampleGrayImages=false",
+        "-dDownsampleMonoImages=false",
+        "-dJPEGQ=95",
         "-sPAPERSIZE=a4",
         "-dFIXEDMEDIA",
         "-dPDFFitPage",
+        f"-sOutputFile={dst_ps}",
+        str(pdf_path),
     ]
-    if duplex:
-        cmd.extend(["-dDuplex=true", "-dTumble=false"])
-    cmd.extend([f"-sOutputFile={dst_pcl}", str(pdf_path)])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-    if proc.returncode != 0 or not dst_pcl.exists() or dst_pcl.stat().st_size == 0:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0 or not dst_ps.exists() or dst_ps.stat().st_size == 0:
         err = (proc.stderr or proc.stdout or "erro desconhecido").strip()
-        raise RuntimeError(f"Ghostscript falhou ao gerar PCL6: {err[:220]}")
+        raise RuntimeError(f"Ghostscript falhou ao gerar PostScript: {err[:220]}")
 
 
-def _send_raw_9100(ip: str, payload: bytes, copies: int = 1, timeout: float = 30.0) -> None:
-    for _ in range(max(1, copies)):
+def _send_raw_9100(ip: str, payload: bytes, copies: int = 1, timeout: float = 45.0) -> None:
+    total = max(1, int(copies))
+    for idx in range(total):
         with socket.create_connection((ip, 9100), timeout=timeout) as sock:
             sock.settimeout(timeout)
             sock.sendall(payload)
+        if idx + 1 < total:
+            time.sleep(0.4)
 
 
-def _wrap_pjl_pdf(pdf_bytes: bytes, job_name: str, duplex: bool) -> bytes:
-    uel = b"\x1b%-12345X"
+def _wrap_pjl(body: bytes, language: str, job_name: str, duplex: bool) -> bytes:
+    uel = "\x1b%-12345X"
     safe_name = "".join(c for c in job_name if c.isalnum() or c in "-_")[:24] or "TOTEM"
-    duplex_cmd = "@PJL SET DUPLEX=ON\r\n@PJL SET BINDING=LONGEDGE\r\n" if duplex else "@PJL SET DUPLEX=OFF\r\n"
+    duplex_cmd = (
+        "@PJL SET DUPLEX=ON\r\n@PJL SET BINDING=LONGEDGE\r\n"
+        if duplex
+        else "@PJL SET DUPLEX=OFF\r\n"
+    )
     header = (
         uel
         + f'@PJL JOB NAME="{safe_name}"\r\n'
+        + "@PJL SET ECONOMODE=OFF\r\n"
+        + "@PJL SET RESOLUTION=600\r\n"
+        + "@PJL SET LIMAGEENHANCE=ON\r\n"
         + duplex_cmd
-        + "@PJL ENTER LANGUAGE=PDF\r\n"
+        + f"@PJL ENTER LANGUAGE={language}\r\n"
     ).encode("ascii")
     footer = (
         uel
         + f'@PJL EOJ NAME="{safe_name}"\r\n'
         + uel
     ).encode("ascii")
-    return header + pdf_bytes + footer
+    return header + body + footer
 
 
 def print_pdf_and_audit(
@@ -122,21 +137,20 @@ def print_pdf_and_audit(
         pages_per_copy = max(1, int(expected_pages))
     expected_total = max(1, pages_per_copy * max(1, int(copies)))
 
-    tmp_pcl: Optional[Path] = None
-    mode_used = "PCL6 (Ghostscript)"
+    tmp_ps: Optional[Path] = None
+    mode_used = "PostScript 600DPI (Ghostscript)"
 
     try:
         if find_ghostscript():
-            fd, pcl_name = tempfile.mkstemp(prefix=f"totem_{job_id}_", suffix=".pcl")
+            fd, ps_name = tempfile.mkstemp(prefix=f"totem_{job_id}_", suffix=".ps")
             os.close(fd)
-            tmp_pcl = Path(pcl_name)
-            _convert_pdf_to_pcl6(src_pdf, tmp_pcl, duplex=duplex)
-            payload = tmp_pcl.read_bytes()
+            tmp_ps = Path(ps_name)
+            _convert_pdf_to_ps(src_pdf, tmp_ps)
+            payload = _wrap_pjl(tmp_ps.read_bytes(), "POSTSCRIPT", job_id or "TOTEM", duplex=duplex)
             _send_raw_9100(ip, payload, copies=copies)
         else:
             mode_used = "PDF + PJL (sem Ghostscript)"
-            pdf_bytes = src_pdf.read_bytes()
-            payload = _wrap_pjl_pdf(pdf_bytes, job_name=job_id or "TOTEM", duplex=duplex)
+            payload = _wrap_pjl(src_pdf.read_bytes(), "PDF", job_id or "TOTEM", duplex=duplex)
             _send_raw_9100(ip, payload, copies=copies)
     except Exception as exc:
         return PrintAuditResult(
@@ -146,29 +160,36 @@ def print_pdf_and_audit(
             count_after=count_before,
         )
     finally:
-        if tmp_pcl and tmp_pcl.exists():
+        if tmp_ps and tmp_ps.exists():
             try:
-                tmp_pcl.unlink()
+                tmp_ps.unlink()
             except OSError:
                 pass
 
-    deadline = time.monotonic() + max(timeout_seconds, expected_total * 12.0)
+    deadline = time.monotonic() + max(timeout_seconds, expected_total * 15.0)
     last_snap = snap_before
     seen_busy_or_delta = False
     idle_stable_since: Optional[float] = None
+    consecutive_offline = 0
+    consecutive_fault = 0
 
     while time.monotonic() < deadline:
         time.sleep(1.5)
         snap = read_printer_snapshot(ip=ip, community=community)
-        last_snap = snap
 
         if not snap.online:
-            return PrintAuditResult(
-                status="JAM_OR_ERROR",
-                message="Impressora ficou offline durante a impressao.",
-                count_before=count_before,
-                count_after=count_before,
-            )
+            consecutive_offline += 1
+            if consecutive_offline >= 4:
+                return PrintAuditResult(
+                    status="JAM_OR_ERROR",
+                    message="Impressora ficou offline por varios ciclos durante a impressao.",
+                    count_before=count_before,
+                    count_after=last_snap.life_count,
+                )
+            continue
+
+        consecutive_offline = 0
+        last_snap = snap
 
         blocking_flags = set(snap.error_flags or []) & {
             "jammed",
@@ -176,19 +197,22 @@ def print_pdf_and_audit(
             "doorOpen",
             "noToner",
             "serviceRequested",
-            "inputTrayEmpty",
             "inputTrayMissing",
         }
         if blocking_flags:
-            delta = (snap.life_count - count_before) if (snap.life_count is not None and count_before is not None) else 0
-            return PrintAuditResult(
-                status="JAM_OR_ERROR",
-                message=f"Falha fisica detectada durante a impressao: {', '.join(sorted(blocking_flags))}",
-                count_before=count_before,
-                count_after=snap.life_count,
-                actual_delta=max(0, delta),
-            )
+            consecutive_fault += 1
+            if consecutive_fault >= 2:
+                delta = (snap.life_count - count_before) if (snap.life_count is not None and count_before is not None) else 0
+                return PrintAuditResult(
+                    status="JAM_OR_ERROR",
+                    message=f"Falha fisica detectada durante a impressao: {', '.join(sorted(blocking_flags))}",
+                    count_before=count_before,
+                    count_after=snap.life_count,
+                    actual_delta=max(0, delta),
+                )
+            continue
 
+        consecutive_fault = 0
         delta = (snap.life_count - count_before) if (snap.life_count is not None and count_before is not None) else 0
         if delta > 0 or snap.status != "idle":
             seen_busy_or_delta = True
@@ -204,7 +228,7 @@ def print_pdf_and_audit(
                 )
             if idle_stable_since is None:
                 idle_stable_since = time.monotonic()
-            elif time.monotonic() - idle_stable_since >= 6.0:
+            elif time.monotonic() - idle_stable_since >= 8.0:
                 break
         else:
             idle_stable_since = None

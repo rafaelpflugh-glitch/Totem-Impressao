@@ -11,10 +11,11 @@ try:
 except Exception:
     pass
 
-# A4 em 150 DPI (leve para rede e nítido em laser P&B)
-A4_W = 1240
-A4_H = 1754
-MARGIN = 60
+# A4 em 300 DPI (alta definição para fotos e documentos em laser 1200 IQ)
+A4_DPI = 300.0
+A4_W = 2480
+A4_H = 3508
+MARGIN = 120
 
 
 def count_pdf_pages(pdf_path: Path) -> int:
@@ -89,22 +90,26 @@ def _open_oriented_image(raw_bytes: bytes) -> Image.Image:
     return img
 
 
-def image_to_a4_pdf(raw_bytes: bytes, dst_path: Path) -> int:
-    """Converte JPG/PNG/HEIC em 1 página A4 centralizada em P&B de alto contraste."""
-    img = _open_oriented_image(raw_bytes)
+def _flatten_rgb(img: Image.Image) -> Image.Image:
     if img.mode in ("RGBA", "LA", "P"):
         bg = Image.new("RGB", img.size, (255, 255, 255))
         if img.mode == "P":
             img = img.convert("RGBA")
         bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
-        img = bg
+        return bg
+    return img
+
+
+def image_to_a4_pdf(raw_bytes: bytes, dst_path: Path) -> int:
+    """Converte JPG/PNG/HEIC em 1 página A4 300 DPI centralizada preservando tons suaves."""
+    img = _flatten_rgb(_open_oriented_image(raw_bytes))
 
     # Se for mais larga que alta, rotaciona 90° para aproveitar melhor o A4
     if img.width > img.height * 1.15:
         img = img.rotate(90, expand=True)
 
     gray = ImageOps.grayscale(img)
-    gray = ImageOps.autocontrast(gray, cutoff=1)
+    gray = ImageOps.autocontrast(gray, cutoff=0.5)
 
     max_w = A4_W - 2 * MARGIN
     max_h = A4_H - 2 * MARGIN
@@ -114,39 +119,35 @@ def image_to_a4_pdf(raw_bytes: bytes, dst_path: Path) -> int:
     x = (A4_W - gray.width) // 2
     y = (A4_H - gray.height) // 2
     canvas.paste(gray, (x, y))
-    canvas.save(str(dst_path), "PDF", resolution=150.0)
+    canvas.save(str(dst_path), "PDF", resolution=A4_DPI, quality=95)
     return 1
 
 
 def id_front_back_to_a4_pdf(front_bytes: bytes, back_bytes: bytes, dst_path: Path) -> int:
-    """Monta frente e verso de RG/CNH centralizados em uma única folha A4 P&B limpa."""
+    """Monta frente e verso de RG/CNH centralizados em uma única folha A4 300 DPI."""
     canvas = Image.new("L", (A4_W, A4_H), 255)
-    slot_w = A4_W - 2 * 110
-    slot_h = (A4_H - 2 * 110 - 90) // 2
+    slot_margin = 220
+    slot_gap = 180
+    slot_w = A4_W - 2 * slot_margin
+    slot_h = (A4_H - 2 * slot_margin - slot_gap) // 2
 
-    y_positions = [110, 110 + slot_h + 90]
+    y_positions = [slot_margin, slot_margin + slot_h + slot_gap]
 
     for idx, raw in enumerate((front_bytes, back_bytes)):
-        img = _open_oriented_image(raw)
-        if img.mode in ("RGBA", "LA", "P"):
-            bg = Image.new("RGB", img.size, (255, 255, 255))
-            if img.mode == "P":
-                img = img.convert("RGBA")
-            bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
-            img = bg
+        img = _flatten_rgb(_open_oriented_image(raw))
 
         # Documento costuma ser horizontal; se veio em pé, gira para encaixar melhor
         if img.height > img.width * 1.15:
             img = img.rotate(90, expand=True)
 
         gray = ImageOps.grayscale(img)
-        gray = ImageOps.autocontrast(gray, cutoff=2)
-        gray = ImageEnhance.Contrast(gray).enhance(1.25)
+        gray = ImageOps.autocontrast(gray, cutoff=1)
+        gray = ImageEnhance.Contrast(gray).enhance(1.15)
         gray.thumbnail((slot_w, slot_h), Image.Resampling.LANCZOS)
 
         x = (A4_W - gray.width) // 2
         y = y_positions[idx] + (slot_h - gray.height) // 2
         canvas.paste(gray, (x, y))
 
-    canvas.save(str(dst_path), "PDF", resolution=150.0)
+    canvas.save(str(dst_path), "PDF", resolution=A4_DPI, quality=95)
     return 1
