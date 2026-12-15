@@ -1,0 +1,25 @@
+# Ambiente Python e caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Banco de dados local (contem PINs e tokens de API)
+totem.db
+totem.db-wal
+totem.db-shm
+data/
+
+# Segredos, certificados mTLS e variaveis de ambiente
+.env
+certs/
+*.crt
+*.key
+*.pem
+
+# Backups da impressora, arte temporaria e arquivos de teste
+*.ucf
+*.pdf
+tela_mx611.jpg
+tela_mx611.png
+*.log

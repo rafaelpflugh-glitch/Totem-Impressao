@@ -1,0 +1,322 @@
+import socket
+import random
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# --- OIDs Padrão RFC 2790 (Host-Resources) e RFC 3805 (Printer-MIB) ---
+OID_SYS_DESCR        = "1.3.6.1.2.1.1.1.0"
+OID_HR_DEV_STATUS    = "1.3.6.1.2.1.25.3.2.1.5.1"
+OID_HR_PRN_STATUS    = "1.3.6.1.2.1.25.3.5.1.1.1"
+OID_HR_ERR_STATE     = "1.3.6.1.2.1.25.3.5.1.2.1"
+OID_LIFE_COUNT       = "1.3.6.1.2.1.43.10.2.1.4.1.1"
+
+OID_INPUT_LVL_BASE   = "1.3.6.1.2.1.43.8.2.1.10.1"
+
+OID_SUPPLY_DESC_BASE = "1.3.6.1.2.1.43.11.1.1.6.1"
+OID_SUPPLY_MAX_BASE  = "1.3.6.1.2.1.43.11.1.1.8.1"
+OID_SUPPLY_LVL_BASE  = "1.3.6.1.2.1.43.11.1.1.9.1"
+
+OID_ALERT_SEV_BASE   = "1.3.6.1.2.1.43.18.1.1.2.1"
+OID_ALERT_DESC_BASE  = "1.3.6.1.2.1.43.18.1.1.8.1"
+
+PRINTER_STATUS_MAP = {
+    1: "other",
+    2: "unknown",
+    3: "idle",
+    4: "printing",
+    5: "warmup",
+}
+
+# Erros no bitmask hrPrinterDetectedErrorState que bloqueiam novo Pix
+BLOCKING_ERRORS = {
+    "noPaper",
+    "noToner",
+    "doorOpen",
+    "jammed",
+    "offline",
+    "serviceRequested",
+    "inputTrayMissing",
+    "inputTrayEmpty",
+    "outputTrayMissing",
+    "outputFull",
+    "markerSupplyMissing",
+}
+
+
+# --- Codificador / Decodificador ASN.1 BER minimalista para SNMPv2c ---
+def _enc_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(b)]) + b
+
+
+def _enc_int(val: int) -> bytes:
+    if val == 0:
+        raw = b"\x00"
+    else:
+        raw = val.to_bytes((val.bit_length() + 8) // 8, "big", signed=True)
+    return b"\x02" + _enc_len(len(raw)) + raw
+
+
+def _enc_str(s: str) -> bytes:
+    raw = s.encode("ascii")
+    return b"\x04" + _enc_len(len(raw)) + raw
+
+
+def _enc_oid(oid: str) -> bytes:
+    parts = [int(x) for x in oid.strip(".").split(".")]
+    out = bytearray([40 * parts[0] + parts[1]])
+    for v in parts[2:]:
+        if v == 0:
+            out.append(0)
+        else:
+            chunks = []
+            while v > 0:
+                chunks.append(v & 0x7F)
+                v >>= 7
+            chunks.reverse()
+            for idx, c in enumerate(chunks):
+                out.append(c | (0x80 if idx < len(chunks) - 1 else 0))
+    return b"\x06" + _enc_len(len(out)) + bytes(out)
+
+
+def _enc_seq(tag: int, body: bytes) -> bytes:
+    return bytes([tag]) + _enc_len(len(body)) + body
+
+
+def _dec_tlv(data: bytes, offset: int) -> Tuple[int, bytes, int]:
+    tag = data[offset]
+    offset += 1
+    first = data[offset]
+    offset += 1
+    if first < 0x80:
+        length = first
+    else:
+        nbytes = first & 0x7F
+        length = int.from_bytes(data[offset : offset + nbytes], "big")
+        offset += nbytes
+    val = data[offset : offset + length]
+    return tag, val, offset + length
+
+
+def _dec_oid(raw: bytes) -> str:
+    if not raw:
+        return ""
+    arcs = [raw[0] // 40, raw[0] % 40]
+    val = 0
+    for b in raw[1:]:
+        val = (val << 7) | (b & 0x7F)
+        if not (b & 0x80):
+            arcs.append(val)
+            val = 0
+    return ".".join(str(a) for a in arcs)
+
+
+def _dec_val(tag: int, raw: bytes) -> Any:
+    if tag == 0x02:  # INTEGER
+        return int.from_bytes(raw, "big", signed=True)
+    if tag in (0x41, 0x42, 0x43, 0x46):  # Counter32, Gauge32, TimeTicks, Counter64
+        return int.from_bytes(raw, "big", signed=False)
+    if tag == 0x04:  # OCTET STRING
+        return raw
+    if tag == 0x06:  # OID
+        return _dec_oid(raw)
+    if tag in (0x05, 0x80, 0x81, 0x82):  # NULL / NoSuchObject / EndOfMibView
+        return None
+    return raw
+
+
+class SimpleSNMP:
+    def __init__(self, ip: str, community: str = "public", port: int = 161, timeout: float = 2.0):
+        self.ip = ip
+        self.community = community
+        self.port = port
+        self.timeout = timeout
+
+    def _request(self, pdu_tag: int, oid: str) -> Tuple[Optional[str], Any, int]:
+        req_id = random.randint(1, 0x7FFFFFFF)
+        varbind = _enc_seq(0x30, _enc_oid(oid) + b"\x05\x00")
+        varbind_list = _enc_seq(0x30, varbind)
+        pdu = _enc_seq(pdu_tag, _enc_int(req_id) + _enc_int(0) + _enc_int(0) + varbind_list)
+        packet = _enc_seq(0x30, _enc_int(1) + _enc_str(self.community) + pdu)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(self.timeout)
+            sock.sendto(packet, (self.ip, self.port))
+            resp, _ = sock.recvfrom(4096)
+
+        _, msg_body, _ = _dec_tlv(resp, 0)
+        _, _, pos = _dec_tlv(msg_body, 0)         # version
+        _, _, pos = _dec_tlv(msg_body, pos)       # community
+        _, pdu_body, _ = _dec_tlv(msg_body, pos)  # GetResponse-PDU
+
+        _, _, p = _dec_tlv(pdu_body, 0)           # req_id
+        _, err_raw, p = _dec_tlv(pdu_body, p)     # error_status
+        _, _, p = _dec_tlv(pdu_body, p)           # error_index
+        if int.from_bytes(err_raw, "big", signed=True) != 0:
+            return None, None, 0x05
+
+        _, vbl_body, _ = _dec_tlv(pdu_body, p)
+        _, vb_body, _ = _dec_tlv(vbl_body, 0)
+        _, oid_raw, vp = _dec_tlv(vb_body, 0)
+        val_tag, val_raw, _ = _dec_tlv(vb_body, vp)
+        return _dec_oid(oid_raw), _dec_val(val_tag, val_raw), val_tag
+
+    def get(self, oid: str) -> Any:
+        _, val, _ = self._request(0xA0, oid)
+        return val
+
+    def walk(self, base_oid: str, max_items: int = 50) -> Dict[str, Any]:
+        results: Dict[str, Any] = {}
+        current = base_oid
+        prefix = base_oid + "."
+        for _ in range(max_items):
+            next_oid, val, tag = self._request(0xA1, current)
+            if not next_oid or tag == 0x82 or not next_oid.startswith(prefix) or next_oid == current:
+                break
+            suffix = next_oid[len(prefix):]
+            results[suffix] = val
+            current = next_oid
+        return results
+
+
+def decode_error_bits(raw: Optional[bytes]) -> List[str]:
+    """Decodifica hrPrinterDetectedErrorState conforme RFC 2790 (MSB = bit 0)."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        return []
+    flags = []
+    byte0_map = [
+        (0x80, "lowPaper"),
+        (0x40, "noPaper"),
+        (0x20, "lowToner"),
+        (0x10, "noToner"),
+        (0x08, "doorOpen"),
+        (0x04, "jammed"),
+        (0x02, "offline"),
+        (0x01, "serviceRequested"),
+    ]
+    b0 = raw[0]
+    for mask, name in byte0_map:
+        if b0 & mask:
+            flags.append(name)
+
+    if len(raw) >= 2:
+        byte1_map = [
+            (0x80, "inputTrayMissing"),
+            (0x40, "outputTrayMissing"),
+            (0x20, "markerSupplyMissing"),
+            (0x10, "outputNearFull"),
+            (0x08, "outputFull"),
+            (0x04, "inputTrayEmpty"),
+            (0x02, "overduePreventMaint"),
+        ]
+        b1 = raw[1]
+        for mask, name in byte1_map:
+            if b1 & mask:
+                flags.append(name)
+    return flags
+
+
+@dataclass
+class PrinterSnapshot:
+    online: bool
+    model: str = ""
+    status: str = "offline"
+    life_count: Optional[int] = None
+    error_flags: List[str] = field(default_factory=list)
+    critical_alerts: List[str] = field(default_factory=list)
+    supplies: Dict[str, Optional[int]] = field(default_factory=dict)
+    can_accept_job: bool = False
+    block_reason: str = ""
+
+
+def _as_text(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        try:
+            return val.decode("utf-8").strip("\x00 ").strip()
+        except UnicodeDecodeError:
+            return val.decode("latin-1", errors="ignore").strip("\x00 ").strip()
+    return str(val or "").strip()
+
+
+def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot:
+    snmp = SimpleSNMP(ip, community=community)
+    try:
+        sys_descr = _as_text(snmp.get(OID_SYS_DESCR))
+        status_code = snmp.get(OID_HR_PRN_STATUS)
+        life_count = snmp.get(OID_LIFE_COUNT)
+        err_raw = snmp.get(OID_HR_ERR_STATE)
+    except (socket.timeout, OSError) as exc:
+        return PrinterSnapshot(online=False, block_reason=f"Sem resposta SNMP: {exc}")
+
+    status_str = PRINTER_STATUS_MAP.get(status_code, f"code_{status_code}")
+    error_flags = decode_error_bits(err_raw)
+
+    # Verifica se todas as bandejas com leitura conhecida estão sem papel (0)
+    all_trays_empty = False
+    try:
+        tray_levels = snmp.walk(OID_INPUT_LVL_BASE)
+        known_levels = [v for v in tray_levels.values() if isinstance(v, int) and v != -2]
+        if known_levels and all(v == 0 for v in known_levels):
+            all_trays_empty = True
+    except (socket.timeout, OSError):
+        pass
+
+    # Lê alertas críticos (severidade 3 = critical na Printer-MIB)
+    critical_alerts: List[str] = []
+    try:
+        sevs = snmp.walk(OID_ALERT_SEV_BASE)
+        descs = snmp.walk(OID_ALERT_DESC_BASE)
+        for idx, sev in sevs.items():
+            if sev == 3:
+                desc = _as_text(descs.get(idx, "Alerta crítico"))
+                if desc:
+                    critical_alerts.append(desc)
+    except (socket.timeout, OSError):
+        pass
+
+    # Lê percentual dos suprimentos (toner, unidade de imagem, kit manutenção)
+    supplies: Dict[str, Optional[int]] = {}
+    try:
+        s_descs = snmp.walk(OID_SUPPLY_DESC_BASE)
+        s_max = snmp.walk(OID_SUPPLY_MAX_BASE)
+        s_lvl = snmp.walk(OID_SUPPLY_LVL_BASE)
+        for idx, name_raw in s_descs.items():
+            name = _as_text(name_raw)
+            mx = s_max.get(idx)
+            lv = s_lvl.get(idx)
+            if isinstance(mx, int) and isinstance(lv, int) and mx > 0 and lv >= 0:
+                supplies[name] = round((lv / mx) * 100)
+            else:
+                supplies[name] = None
+    except (socket.timeout, OSError):
+        pass
+
+    # Regra de Preflight: só libera Pix se máquina estiver pronta, com papel e sem falhas
+    blocking = [f for f in error_flags if f in BLOCKING_ERRORS]
+    if life_count is None:
+        can_accept, reason = False, "Contador SNMP indisponível"
+    elif blocking:
+        can_accept, reason = False, f"Erro físico detectado: {', '.join(blocking)}"
+    elif all_trays_empty:
+        can_accept, reason = False, "Todas as bandejas sem papel"
+    elif critical_alerts:
+        can_accept, reason = False, f"Alerta crítico: {'; '.join(critical_alerts)}"
+    elif status_str not in ("idle", "warmup"):
+        can_accept, reason = False, f"Impressora ocupada/indisponível ({status_str})"
+    else:
+        can_accept, reason = True, "Pronta"
+
+    return PrinterSnapshot(
+        online=True,
+        model=sys_descr,
+        status=status_str,
+        life_count=life_count,
+        error_flags=error_flags,
+        critical_alerts=critical_alerts,
+        supplies=supplies,
+        can_accept_job=can_accept,
+        block_reason=reason,
+    )
