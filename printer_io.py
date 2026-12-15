@@ -1,252 +1,229 @@
-import http.client
+import os
+import shutil
 import socket
-import struct
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Optional
 
-from snmp_monitor import BLOCKING_ERRORS, read_printer_snapshot
+from snmp_monitor import read_printer_snapshot
 
 
 @dataclass
 class PrintAuditResult:
-    status: str  # SUCCESS | PREFLIGHT_BLOCKED | SEND_ERROR | PRINTER_FAULT | TIMEOUT
+    status: str  # SUCCESS | JAM_OR_ERROR | COUNTER_MISMATCH | SEND_ERROR | PRINTER_BLOCKED
     message: str
     count_before: Optional[int] = None
     count_after: Optional[int] = None
-    expected_delta: int = 0
     actual_delta: int = 0
 
 
-# --- Cliente IPP 1.1 minimalista (RFC 8010 / 8011, sem dependências externas) ---
-def _ipp_attr(tag: int, name: str, value: bytes) -> bytes:
-    n = name.encode("ascii")
-    return struct.pack(">BH", tag, len(n)) + n + struct.pack(">H", len(value)) + value
+def find_ghostscript() -> Optional[str]:
+    for name in ("gswin64c", "gswin32c", "gs"):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    gs_roots = [
+        Path(r"C:\Program Files\gs"),
+        Path(r"C:\Program Files (x86)\gs"),
+    ]
+    for root in gs_roots:
+        if root.is_dir():
+            for exe in sorted(root.glob("gs*/bin/gswin*c.exe"), reverse=True):
+                if exe.is_file():
+                    return str(exe)
+    return None
 
 
-def _ipp_parse_response(data: bytes) -> Tuple[int, Dict[str, List[bytes]]]:
-    if len(data) < 8:
-        raise ValueError("Resposta IPP incompleta")
-    _, _, status_code, _ = struct.unpack(">BBHI", data[:8])
-    attrs: Dict[str, List[bytes]] = {}
-    pos = 8
-    current_name = ""
+def _convert_pdf_to_pcl6(pdf_path: Path, dst_pcl: Path, duplex: bool) -> None:
+    gs = find_ghostscript()
+    if not gs:
+        raise RuntimeError("Ghostscript nao encontrado no sistema.")
 
-    while pos < len(data):
-        tag = data[pos]
-        pos += 1
-        if tag == 0x03:  # end-of-attributes-tag
-            break
-        if tag < 0x10:   # delimiter tag (group header)
-            continue
-        if pos + 2 > len(data):
-            break
-        nlen = struct.unpack(">H", data[pos : pos + 2])[0]
-        pos += 2
-        name = data[pos : pos + nlen].decode("utf-8", errors="ignore")
-        pos += nlen
-        if pos + 2 > len(data):
-            break
-        vlen = struct.unpack(">H", data[pos : pos + 2])[0]
-        pos += 2
-        val = data[pos : pos + vlen]
-        pos += vlen
-        if name:
-            current_name = name
-        if current_name:
-            attrs.setdefault(current_name, []).append(val)
+    cmd = [
+        gs,
+        "-dNOPAUSE",
+        "-dBATCH",
+        "-dSAFER",
+        "-sDEVICE=pxlmono",
+        "-r300",
+        "-sPAPERSIZE=a4",
+        "-dFIXEDMEDIA",
+        "-dPDFFitPage",
+    ]
+    if duplex:
+        cmd.extend(["-dDuplex=true", "-dTumble=false"])
+    cmd.extend([f"-sOutputFile={dst_pcl}", str(pdf_path)])
 
-    return status_code, attrs
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0 or not dst_pcl.exists() or dst_pcl.stat().st_size == 0:
+        err = (proc.stderr or proc.stdout or "erro desconhecido").strip()
+        raise RuntimeError(f"Ghostscript falhou ao gerar PCL6: {err[:220]}")
 
 
-def _ipp_post(ip: str, path: str, body: bytes, port: int = 631, timeout: float = 15.0) -> Tuple[int, int, Dict[str, List[bytes]]]:
-    conn = http.client.HTTPConnection(ip, port, timeout=timeout)
-    try:
-        conn.request("POST", path, body=body, headers={"Content-Type": "application/ipp"})
-        resp = conn.getresponse()
-        raw = resp.read()
-        if resp.status != 200:
-            return resp.status, -1, {}
-        ipp_status, attrs = _ipp_parse_response(raw)
-        return resp.status, ipp_status, attrs
-    finally:
-        conn.close()
+def _send_raw_9100(ip: str, payload: bytes, copies: int = 1, timeout: float = 30.0) -> None:
+    for _ in range(max(1, copies)):
+        with socket.create_connection((ip, 9100), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(payload)
 
 
-def discover_ipp_pdf_support(ip: str, port: int = 631, timeout: float = 5.0) -> Tuple[Optional[str], List[str]]:
-    """Descobre o endpoint IPP da impressora e lista os formatos aceitos antes de gastar papel."""
-    for path in ("/ipp/print", "/ipp/printer", "/ipp", "/"):
-        uri = f"ipp://{ip}:{port}{path}".encode("utf-8")
-        req = (
-            struct.pack(">BBHI", 1, 1, 0x000B, 1)  # Get-Printer-Attributes
-            + b"\x01"
-            + _ipp_attr(0x47, "attributes-charset", b"utf-8")
-            + _ipp_attr(0x48, "attributes-natural-language", b"en")
-            + _ipp_attr(0x45, "printer-uri", uri)
-            + _ipp_attr(0x44, "requested-attributes", b"document-format-supported")
-            + b"\x03"
-        )
-        try:
-            http_code, ipp_code, attrs = _ipp_post(ip, path, req, port=port, timeout=timeout)
-        except OSError:
-            return None, []
-
-        if http_code == 200 and 0 <= ipp_code < 0x0400:
-            formats = [v.decode("ascii", errors="ignore") for v in attrs.get("document-format-supported", [])]
-            return path, formats
-    return None, []
-
-
-def send_pdf_via_ipp(
-    ip: str,
-    pdf_bytes: bytes,
-    job_id: str,
-    copies: int = 1,
-    duplex: bool = False,
-    port: int = 631,
-    timeout: float = 20.0,
-) -> None:
-    path, formats = discover_ipp_pdf_support(ip, port=port)
-    if not path:
-        raise RuntimeError("Porta IPP (631) não respondeu na impressora. Verifique se IPP está ativo no EWS.")
-
-    if formats and "application/pdf" not in formats:
-        raise RuntimeError(
-            f"Impressora não aceita PDF direto via IPP. Formatos suportados: {', '.join(formats)}"
-        )
-
-    safe_name = "".join(c for c in job_id if c.isalnum() or c in "-_")[:32] or "TOTEMJOB"
-    uri = f"ipp://{ip}:{port}{path}".encode("utf-8")
-    sides = b"two-sided-long-edge" if duplex else b"one-sided"
-
-    ipp_header = (
-        struct.pack(">BBHI", 1, 1, 0x0002, 2)  # Print-Job
-        + b"\x01"  # operation-attributes-tag
-        + _ipp_attr(0x47, "attributes-charset", b"utf-8")
-        + _ipp_attr(0x48, "attributes-natural-language", b"en")
-        + _ipp_attr(0x45, "printer-uri", uri)
-        + _ipp_attr(0x42, "requesting-user-name", b"totem")
-        + _ipp_attr(0x42, "job-name", safe_name.encode("ascii"))
-        + _ipp_attr(0x49, "document-format", b"application/pdf")
-        + b"\x02"  # job-attributes-tag
-        + _ipp_attr(0x21, "copies", struct.pack(">i", max(1, copies)))
-        + _ipp_attr(0x44, "sides", sides)
-        + b"\x03"  # end-of-attributes-tag
-    )
-
-    http_code, ipp_code, attrs = _ipp_post(ip, path, ipp_header + pdf_bytes, port=port, timeout=timeout)
-    if http_code != 200 or ipp_code >= 0x0400:
-        msg = ""
-        if "status-message" in attrs and attrs["status-message"]:
-            msg = attrs["status-message"][0].decode("utf-8", errors="ignore")
-        raise RuntimeError(f"IPP recusou o job (HTTP {http_code}, IPP 0x{ipp_code:04X}) {msg}".strip())
-
-
-def send_raw_9100_pure_pdf(ip: str, pdf_bytes: bytes, port: int = 9100, timeout: float = 15.0) -> None:
-    """Envia PDF puro sem PJL para o SmartSwitch da Lexmark detectar %PDF- automaticamente."""
-    with socket.create_connection((ip, port), timeout=timeout) as sock:
-        sock.settimeout(timeout)
-        sock.sendall(pdf_bytes)
+def _wrap_pjl_pdf(pdf_bytes: bytes, job_name: str, duplex: bool) -> bytes:
+    uel = b"\x1b%-12345X"
+    safe_name = "".join(c for c in job_name if c.isalnum() or c in "-_")[:24] or "TOTEM"
+    duplex_cmd = "@PJL SET DUPLEX=ON\r\n@PJL SET BINDING=LONGEDGE\r\n" if duplex else "@PJL SET DUPLEX=OFF\r\n"
+    header = (
+        uel
+        + f'@PJL JOB NAME="{safe_name}"\r\n'
+        + duplex_cmd
+        + "@PJL ENTER LANGUAGE=PDF\r\n"
+    ).encode("ascii")
+    footer = (
+        uel
+        + f'@PJL EOJ NAME="{safe_name}"\r\n'
+        + uel
+    ).encode("ascii")
+    return header + pdf_bytes + footer
 
 
 def print_pdf_and_audit(
     ip: str,
     pdf_path: str,
-    expected_pages: int,
+    expected_pages: int = 1,
     copies: int = 1,
     duplex: bool = False,
-    job_id: str = "TEST001",
+    job_id: str = "",
     community: str = "public",
     protocol: str = "ipp",
-    poll_interval: float = 1.5,
-    timeout_seconds: float = 90.0,
+    timeout_seconds: float = 120.0,
+    duplex_counter_mode: str = "per_face",
+    **kwargs: Any,
 ) -> PrintAuditResult:
-    expected_delta = expected_pages * copies
+    src_pdf = Path(pdf_path)
+    if not src_pdf.is_file():
+        return PrintAuditResult(status="SEND_ERROR", message="Arquivo PDF ausente para envio.")
 
-    pdf_bytes = Path(pdf_path).read_bytes()
-    if not pdf_bytes.lstrip().startswith(b"%PDF-"):
+    snap_before = read_printer_snapshot(ip=ip, community=community)
+    if not snap_before.can_accept_job:
         return PrintAuditResult(
-            status="PREFLIGHT_BLOCKED",
-            message="Arquivo selecionado não é um PDF válido (cabeçalho %PDF- ausente).",
-            expected_delta=expected_delta,
+            status="PRINTER_BLOCKED",
+            message=f"Impressora bloqueada antes do envio: {snap_before.block_reason}",
+            count_before=snap_before.life_count,
+            count_after=snap_before.life_count,
         )
 
-    # 1. Preflight SNMP antes de tocar no papel
-    pre = read_printer_snapshot(ip, community=community)
-    if not pre.can_accept_job or pre.life_count is None:
-        return PrintAuditResult(
-            status="PREFLIGHT_BLOCKED",
-            message=f"Bloqueado no preflight: {pre.block_reason}",
-            count_before=pre.life_count,
-            expected_delta=expected_delta,
-        )
+    count_before = snap_before.life_count
+    if duplex and duplex_counter_mode == "per_sheet":
+        pages_per_copy = (max(1, int(expected_pages)) + 1) // 2
+    else:
+        pages_per_copy = max(1, int(expected_pages))
+    expected_total = max(1, pages_per_copy * max(1, int(copies)))
 
-    count_before = pre.life_count
+    tmp_pcl: Optional[Path] = None
+    mode_used = "PCL6 (Ghostscript)"
 
-    # 2. Envio pelo protocolo escolhido
     try:
-        if protocol == "raw9100":
-            send_raw_9100_pure_pdf(ip, pdf_bytes)
+        if find_ghostscript():
+            fd, pcl_name = tempfile.mkstemp(prefix=f"totem_{job_id}_", suffix=".pcl")
+            os.close(fd)
+            tmp_pcl = Path(pcl_name)
+            _convert_pdf_to_pcl6(src_pdf, tmp_pcl, duplex=duplex)
+            payload = tmp_pcl.read_bytes()
+            _send_raw_9100(ip, payload, copies=copies)
         else:
-            send_pdf_via_ipp(ip, pdf_bytes, job_id=job_id, copies=copies, duplex=duplex)
+            mode_used = "PDF + PJL (sem Ghostscript)"
+            pdf_bytes = src_pdf.read_bytes()
+            payload = _wrap_pjl_pdf(pdf_bytes, job_name=job_id or "TOTEM", duplex=duplex)
+            _send_raw_9100(ip, payload, copies=copies)
     except Exception as exc:
         return PrintAuditResult(
             status="SEND_ERROR",
-            message=f"Falha ao enviar ({protocol}): {exc}",
+            message=f"Falha ao enviar impressao ({mode_used}): {exc}",
             count_before=count_before,
-            expected_delta=expected_delta,
+            count_after=count_before,
         )
+    finally:
+        if tmp_pcl and tmp_pcl.exists():
+            try:
+                tmp_pcl.unlink()
+            except OSError:
+                pass
 
-    # 3. Auditoria física em loop fechado
-    deadline = time.monotonic() + timeout_seconds
-    last_count = count_before
+    deadline = time.monotonic() + max(timeout_seconds, expected_total * 12.0)
+    last_snap = snap_before
+    seen_busy_or_delta = False
+    idle_stable_since: Optional[float] = None
 
     while time.monotonic() < deadline:
-        time.sleep(poll_interval)
-        snap = read_printer_snapshot(ip, community=community)
+        time.sleep(1.5)
+        snap = read_printer_snapshot(ip=ip, community=community)
+        last_snap = snap
 
         if not snap.online:
             return PrintAuditResult(
-                status="PRINTER_FAULT",
-                message=f"Impressora perdeu comunicação durante o job: {snap.block_reason}",
+                status="JAM_OR_ERROR",
+                message="Impressora ficou offline durante a impressao.",
                 count_before=count_before,
-                count_after=last_count,
-                expected_delta=expected_delta,
-                actual_delta=last_count - count_before,
+                count_after=count_before,
             )
 
-        if snap.life_count is not None:
-            last_count = snap.life_count
-
-        actual_delta = last_count - count_before
-
-        blocking = [f for f in snap.error_flags if f in BLOCKING_ERRORS]
-        if blocking or snap.critical_alerts:
+        blocking_flags = set(snap.error_flags or []) & {
+            "jammed",
+            "noPaper",
+            "doorOpen",
+            "noToner",
+            "serviceRequested",
+            "inputTrayEmpty",
+            "inputTrayMissing",
+        }
+        if blocking_flags:
+            delta = (snap.life_count - count_before) if (snap.life_count is not None and count_before is not None) else 0
             return PrintAuditResult(
-                status="PRINTER_FAULT",
-                message=f"Falha física no meio do job: flags={blocking}, alertas={snap.critical_alerts}",
+                status="JAM_OR_ERROR",
+                message=f"Falha fisica detectada durante a impressao: {', '.join(sorted(blocking_flags))}",
                 count_before=count_before,
-                count_after=last_count,
-                expected_delta=expected_delta,
-                actual_delta=actual_delta,
+                count_after=snap.life_count,
+                actual_delta=max(0, delta),
             )
 
-        if actual_delta >= expected_delta and snap.status == "idle":
-            return PrintAuditResult(
-                status="SUCCESS",
-                message="Impressão confirmada fisicamente pelo contador do motor.",
-                count_before=count_before,
-                count_after=last_count,
-                expected_delta=expected_delta,
-                actual_delta=actual_delta,
-            )
+        delta = (snap.life_count - count_before) if (snap.life_count is not None and count_before is not None) else 0
+        if delta > 0 or snap.status != "idle":
+            seen_busy_or_delta = True
+
+        if snap.status == "idle" and seen_busy_or_delta:
+            if delta >= expected_total:
+                return PrintAuditResult(
+                    status="SUCCESS",
+                    message=f"Impresso e auditado via {mode_used} (+{delta} pag.).",
+                    count_before=count_before,
+                    count_after=snap.life_count,
+                    actual_delta=delta,
+                )
+            if idle_stable_since is None:
+                idle_stable_since = time.monotonic()
+            elif time.monotonic() - idle_stable_since >= 6.0:
+                break
+        else:
+            idle_stable_since = None
+
+    final_after = last_snap.life_count
+    final_delta = (final_after - count_before) if (final_after is not None and count_before is not None) else 0
+    if final_delta >= expected_total:
+        return PrintAuditResult(
+            status="SUCCESS",
+            message=f"Impresso e auditado via {mode_used} (+{final_delta} pag.).",
+            count_before=count_before,
+            count_after=final_after,
+            actual_delta=final_delta,
+        )
 
     return PrintAuditResult(
-        status="TIMEOUT",
-        message=f"Tempo esgotado ({timeout_seconds}s). Saiu {last_count - count_before} de {expected_delta} páginas.",
+        status="COUNTER_MISMATCH",
+        message=f"Esperado +{expected_total} pag., mas o contador subiu +{final_delta} ({mode_used}).",
         count_before=count_before,
-        count_after=last_count,
-        expected_delta=expected_delta,
-        actual_delta=last_count - count_before,
+        count_after=final_after,
+        actual_delta=max(0, final_delta),
     )
