@@ -1,0 +1,174 @@
+import socket
+import time
+from datetime import datetime
+from typing import Any, Dict, Optional
+
+import alerts
+import database as db
+from services.maintenance import _cleanup_expired_files, cleanup_job_files
+from services.print_worker import print_lock
+from services.state import is_maintenance_active, live_state
+from snmp_monitor import PrinterSnapshot, read_printer_snapshot
+
+_last_keep_awake: float = 0.0
+_printer_offline_since: Optional[float] = None
+
+
+def _refresh_snapshot() -> PrinterSnapshot:
+    s = db.get_settings()
+    snap = read_printer_snapshot(
+        ip=s.get("printer_ip", "").strip(),
+        community=s.get("snmp_community", "public").strip() or "public",
+    )
+    live_state["snapshot"] = snap
+    return snap
+
+
+def _send_preventive_supply_alerts(snap: PrinterSnapshot, threshold: int = 15) -> None:
+    """Dispara alerta preventivo no Telegram (cooldown 24h por suprimento) se < 15%."""
+    for name, pct in (snap.supplies or {}).items():
+        if pct is None or pct >= threshold:
+            continue
+        low_name = name.lower()
+        is_imaging = any(tok in low_name for tok in ("imagem", "unid", "drum", "kit", "fusor", "cilindro"))
+        slug = "".join(c if c.isalnum() else "_" for c in low_name).strip("_")[:32] or "item"
+        title = (
+            "🟠 Unidade de imagem / kit próximo do fim"
+            if is_imaging
+            else "🟡 Toner abaixo de 15%"
+        )
+        alerts.send_alert(
+            f"preventive_supply_{slug}",
+            title,
+            f"{name}: {pct}% restante. Programe a reposição antes de parar o totem.",
+            cooldown_seconds=86400,
+        )
+
+
+def build_daily_summary_text(machine_name: str, report: Dict[str, Any]) -> str:
+    """Monta texto limpo do resumo diário para envio às 19h no Telegram."""
+    s = report["summary"]
+    label = report.get("period_label", "Hoje")
+    gross = f"R$ {float(s.get('gross_revenue', 0.0)):.2f}".replace(".", ",")
+    share = f"R$ {float(s.get('partner_share', 0.0)):.2f}".replace(".", ",")
+    share_pct = s.get("revenue_share_pct", 0)
+    errors_total = int(s.get("refund_error_count", 0)) + int(s.get("pending_audit_count", 0))
+    return (
+        f"Ponto: {machine_name}\n"
+        f"Data: {label}\n"
+        f"Páginas (impressas + digitalizadas): {s.get('billed_pages', 0)} ({s.get('completed_jobs', 0)} pedidos)\n"
+        f"Faturamento bruto: {gross}\n"
+        f"Repasse da loja ({share_pct}%): {share}\n"
+        f"Estornos: {s.get('refunded_jobs', 0)} | Erros/Auditoria: {errors_total}"
+    )
+
+
+def maybe_send_daily_summary(now: Optional[datetime] = None) -> bool:
+    """Envia resumo diário automático às 19h (horário local), no máximo 1x por dia."""
+    cur = now or datetime.now()
+    if cur.hour < 19:
+        return False
+    today_key = cur.strftime("%Y-%m-%d")
+    s = db.get_settings()
+    if s.get("last_daily_summary_date", "").strip() == today_key:
+        return False
+    report = db.get_financial_report(period="today")
+    body = build_daily_summary_text(s.get("machine_name", "Totem Print"), report)
+    sent = alerts.send_alert(
+        f"daily_summary_{today_key}",
+        "📊 Resumo Diário do Totem (19h)",
+        body,
+        cooldown_seconds=86400,
+        force=True,
+    )
+    if sent:
+        db.update_settings({"last_daily_summary_date": today_key})
+    return sent
+
+
+def _maybe_send_keep_awake(settings: Dict[str, str]) -> None:
+    global _last_keep_awake
+    if settings.get("keep_awake_enabled") != "1":
+        return
+    hour = datetime.now().hour
+    if not (8 <= hour <= 23):
+        return
+    now = time.monotonic()
+    if now - _last_keep_awake < 3000:
+        return
+    ip = settings.get("printer_ip", "").strip()
+    if not ip:
+        return
+    try:
+        uel = b"\x1b%-12345X"
+        cmd = uel + b'@PJL\r\n@PJL RDYMSG DISPLAY="ESCANEIE O QR CODE"\r\n' + uel
+        with socket.create_connection((ip, 9100), timeout=4.0) as sock:
+            sock.sendall(cmd)
+        _last_keep_awake = now
+    except OSError:
+        pass
+
+
+def snmp_watchdog_loop() -> None:
+    global _printer_offline_since
+    while True:
+        try:
+            _cleanup_expired_files()
+            s_exp = db.get_settings()
+            exp_mins = int(s_exp.get("pix_expire_minutes", "10") or 10)
+            for expired_id in db.expire_stale_awaiting_jobs(exp_mins):
+                cleanup_job_files(expired_id)
+
+            if not print_lock.locked():
+                snap = _refresh_snapshot()
+                s = db.get_settings()
+                _maybe_send_keep_awake(s)
+
+                # Alerta se a impressora ficar offline por mais de 3 minutos
+                if not snap.online:
+                    if _printer_offline_since is None:
+                        _printer_offline_since = time.monotonic()
+                    elif time.monotonic() - _printer_offline_since >= 180.0:
+                        alerts.send_alert(
+                            "printer_offline",
+                            "🔴 Impressora offline há mais de 3 min",
+                            f"IP {s.get('printer_ip')} sem resposta SNMP ({snap.block_reason}).",
+                            cooldown_seconds=1800,
+                        )
+                else:
+                    _printer_offline_since = None
+                    _send_preventive_supply_alerts(snap, threshold=15)
+
+                maybe_send_daily_summary()
+
+                if (
+                    not is_maintenance_active(s)
+                    and snap.online
+                    and snap.life_count is not None
+                    and snap.status == "idle"
+                ):
+                    prev_str = s.get("last_audited_counter", "").strip()
+                    if not prev_str:
+                        db.update_settings({"last_audited_counter": snap.life_count})
+                    else:
+                        prev_c = int(prev_str)
+                        if snap.life_count > prev_c:
+                            delta_dev = snap.life_count - prev_c
+                            db.log_counter_deviation(
+                                machine_id=s["machine_id"],
+                                prev_counter=prev_c,
+                                new_counter=snap.life_count,
+                                note="Contador subiu fora de job pago e fora do modo manutenção",
+                            )
+                            db.update_settings({"last_audited_counter": snap.life_count})
+                            alerts.send_alert(
+                                "counter_deviation",
+                                f"⚠️ Desvio de contador (+{delta_dev} pág.)",
+                                f"Contador subiu de {prev_c} para {snap.life_count} fora de job pago/manutenção.",
+                                cooldown_seconds=1800,
+                            )
+                        elif snap.life_count < prev_c:
+                            db.update_settings({"last_audited_counter": snap.life_count})
+        except Exception:
+            pass
+        time.sleep(3.0)
