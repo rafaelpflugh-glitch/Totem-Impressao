@@ -5,8 +5,38 @@ let recalcTimer = null;
 let publicStatus = { supports_color: false, price_first_page: 0, price_extra_page: 0, price_color_first_page: 0, price_color_extra_page: 0, price_scan_page: 0 };
 let deferredInstallPrompt = null;
 const ACTIVE_JOB_KEY = "totem_active_job_id";
+const THEME_KEY = "printfacil_theme";
 
 function brl(v) { return "R$ " + Number(v || 0).toFixed(2).replace(".", ","); }
+
+// --- Tema Escuro / Claro (padrão escuro, salvo em localStorage) ---
+function applyTheme(theme) {
+  const isLight = theme === "light";
+  if (isLight) {
+    document.documentElement.setAttribute("data-theme", "light");
+  } else {
+    document.documentElement.removeAttribute("data-theme");
+  }
+  const ico = document.getElementById("themeIcon");
+  if (ico) ico.textContent = isLight ? "🌙" : "☀️";
+  const meta = document.getElementById("metaThemeColor");
+  if (meta) meta.setAttribute("content", isLight ? "#F8FAFC" : "#0B0F14");
+}
+
+function initTheme() {
+  let saved = "dark";
+  try { saved = localStorage.getItem(THEME_KEY) || "dark"; } catch (_) {}
+  applyTheme(saved);
+}
+
+function toggleTheme() {
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+  const next = isLight ? "dark" : "light";
+  try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
+  applyTheme(next);
+}
+
+initTheme();
 
 // --- PWA Service Worker & Instalação ---
 if ("serviceWorker" in navigator) {
@@ -85,8 +115,9 @@ function clearActiveJob() {
 }
 
 function setStep(num) {
-  for (let i = 1; i <= 4; i++) {
+  for (let i = 1; i <= 3; i++) {
     const el = document.getElementById("st" + i);
+    if (!el) continue;
     el.classList.remove("active", "done");
     if (i < num) el.classList.add("done");
     else if (i === num) el.classList.add("active");
@@ -114,10 +145,9 @@ function showOnly(id) {
   for (const el of ["blockedCard", "stepUpload", "stepScanMore", "stepConfig", "stepPix", "stepStatus"]) {
     document.getElementById(el).classList.toggle("hidden", el !== id);
   }
-  if (id === "stepUpload" || id === "stepScanMore") setStep(1);
-  else if (id === "stepConfig") setStep(2);
-  else if (id === "stepPix") setStep(3);
-  else if (id === "stepStatus") setStep(4);
+  if (id === "stepUpload" || id === "stepScanMore" || id === "stepConfig") setStep(1);
+  else if (id === "stepPix") setStep(2);
+  else if (id === "stepStatus") setStep(3);
 }
 
 function onFilePick(inputId, dzId, titleId, subId, previewId) {
@@ -182,8 +212,8 @@ function updateScanUI() {
       "Coloque folhas A4 soltas e sem grampos no alimentador superior (texto para cima). Para RG/CNH ou plastificados, use a opção RG / CNH.";
   } else {
     document.getElementById("scanTip").textContent = (source === "Feeder")
-      ? "Coloque as folhas viradas para cima no alimentador superior (ADF) e toque em Escanear Agora."
-      : "Levante a tampa, coloque a folha virada para baixo no vidro, feche e toque em Escanear Agora.";
+      ? "Coloque as folhas viradas para cima no alimentador superior e toque em Ler Folha Agora."
+      : "Levante a tampa, coloque a folha virada para baixo no vidro, feche e toque em Ler Folha Agora.";
   }
 }
 
@@ -198,9 +228,9 @@ async function loadPublicStatus() {
     const ps = brl(d.price_scan_page);
     if (d.supports_color) {
       const pc1 = brl(d.price_color_first_page);
-      document.getElementById("priceHint").textContent = `P&B ${p1} • Cor ${pc1} • Scan ${ps}`;
+      document.getElementById("priceHint").textContent = `P&B ${p1} • Cor ${pc1} • Digitalizar ${ps}`;
     } else {
-      document.getElementById("priceHint").textContent = `Imprimir ${p1} (+${p2}) • Scan ${ps}`;
+      document.getElementById("priceHint").textContent = `Imprimir ${p1} (+${p2}) • Digitalizar ${ps}`;
     }
 
     const b = document.getElementById("statusBadge");
@@ -513,8 +543,8 @@ async function copyPix() {
   } catch (_) {}
   if (!copied) copied = fallbackCopyText(txt);
   if (copied) {
-    btn.textContent = "Código Pix copiado!";
-    setTimeout(() => btn.textContent = "Copiar código Pix (Copia e Cola)", 2400);
+    btn.textContent = "Código Pix copiado ✓";
+    setTimeout(() => btn.textContent = "Copiar código Pix", 3000);
   } else {
     alert("Selecione e copie o código Pix exibido na tela.");
   }

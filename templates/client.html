@@ -3,37 +3,47 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#090b10" />
+  <meta name="theme-color" id="metaThemeColor" content="#0B0F14" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <meta name="apple-mobile-web-app-title" content="Totem Print" />
+  <meta name="apple-mobile-web-app-title" content="PrintFácil" />
   <meta name="mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest-cliente.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
-  <title>Impressão Expressa — Totem Print</title>
+  <title>PrintFácil — por CPA Soluções Digitais</title>
   <link rel="stylesheet" href="/static/styles.css?v=__ASSET_V__" />
 </head>
 <body class="page-client">
   <div class="wrap">
-    <div class="brand">
+    <header class="brand">
       <div class="brand-left">
-        <div class="logo">
+        <div class="logo" aria-hidden="true">
           <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/>
           </svg>
         </div>
-        <div>
-          <h1 id="machineName">Impressão Expressa</h1>
-          <div class="sub" id="priceHint">Carregando tarifas...</div>
+        <div class="brand-copy">
+          <h1>PrintFácil</h1>
+          <div class="brand-sub">por CPA Soluções Digitais</div>
         </div>
       </div>
-      <span id="statusBadge" class="pill warn"><span class="dot"></span>Checando</span>
+      <div class="brand-actions">
+        <span id="statusBadge" class="pill warn"><span class="dot"></span>Checando</span>
+        <button id="btnThemeToggle" type="button" class="theme-btn" onclick="toggleTheme()" aria-label="Alternar tema claro ou escuro" title="Alternar tema">
+          <span id="themeIcon" aria-hidden="true">☀️</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="point-bar">
+      <span id="machineName" class="point-name">Autoatendimento</span>
+      <span id="priceHint" class="point-prices">Carregando tarifas...</span>
     </div>
 
     <div id="pwaInstallBar" class="pwa-bar hidden">
       <div class="pwa-bar-text" id="pwaBarText">
-        <strong>Instalar App no Celular</strong>
+        <strong>Instalar PrintFácil no Celular</strong>
         Envie PDFs direto do WhatsApp e imprima em 1 toque
       </div>
       <div style="display:flex; align-items:center; gap:4px;">
@@ -42,15 +52,14 @@
       </div>
     </div>
 
-    <div class="stepper" id="stepper">
+    <nav class="stepper" id="stepper" aria-label="Etapas do pedido">
       <div class="st-item active" id="st1">1. Arquivo</div>
-      <div class="st-item" id="st2">2. Ajustes</div>
-      <div class="st-item" id="st3">3. Pix</div>
-      <div class="st-item" id="st4">4. Pronto</div>
-    </div>
+      <div class="st-item" id="st2">2. Pix</div>
+      <div class="st-item" id="st3">3. Retirar</div>
+    </nav>
 
     <div id="blockedCard" class="card hidden" style="text-align:center;">
-      <div style="color:#f87171; margin-bottom:8px;">
+      <div style="color:var(--red); margin-bottom:8px;">
         <svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
       </div>
       <h2 id="blockedTitle" style="margin:0 0 6px; font-size:1.05rem;">Totem indisponível agora</h2>
@@ -65,16 +74,22 @@
     <div id="stepUpload" class="card hidden">
       <div class="service-grid">
         <button id="tabDoc" class="srv-btn active" onclick="setTab('doc')">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
-          PDF / Foto
+          <span class="srv-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          </span>
+          <span class="srv-title">Imprimir<br/>PDF / Foto</span>
         </button>
         <button id="tabId" class="srv-btn" onclick="setTab('id')">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
-          RG / CNH
+          <span class="srv-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>
+          </span>
+          <span class="srv-title">RG / CNH<br/>Frente e Verso</span>
         </button>
         <button id="tabScan" class="srv-btn" onclick="setTab('scan')">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
-          Xerox / Scan
+          <span class="srv-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="12" x2="21" y2="12"/></svg>
+          </span>
+          <span class="srv-title">Copiar<br/>Folha</span>
         </button>
       </div>
 
@@ -82,7 +97,7 @@
         <div class="dropzone" id="dzDoc">
           <input id="fileDoc" type="file" accept=".pdf,image/*,.webp,.heic,.heif" onchange="onFilePick('fileDoc','dzDoc','dzDocTitle','dzDocSub','dzDocPreview')" />
           <img id="dzDocPreview" class="thumb-preview hidden" alt="Prévia" />
-          <svg id="dzDocIcon" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <svg id="dzDocIcon" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="dz-svg"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <div class="dz-title" id="dzDocTitle">Toque para escolher o arquivo</div>
           <div class="dz-sub" id="dzDocSub">PDF, foto da galeria (JPG, PNG, WebP), boleto ou comprovante</div>
         </div>
@@ -92,7 +107,7 @@
       <div id="panelId" class="hidden">
         <div class="dropzone dropzone-compact" id="dzFront">
           <input id="fileFront" type="file" accept="image/*,.webp,.heic,.heif" onchange="onFilePick('fileFront','dzFront','dzFrontTitle','dzFrontSub')" />
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2" style="flex-shrink:0;"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M14 10h4M14 14h4"/></svg>
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="dz-svg" style="flex-shrink:0;"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2"/><path d="M14 10h4M14 14h4"/></svg>
           <div>
             <div class="dz-title" id="dzFrontTitle">Foto da FRENTE</div>
             <div class="dz-sub" id="dzFrontSub">Toque para tirar foto ou abrir galeria</div>
@@ -100,7 +115,7 @@
         </div>
         <div class="dropzone dropzone-compact" id="dzBack">
           <input id="fileBack" type="file" accept="image/*,.webp,.heic,.heif" onchange="onFilePick('fileBack','dzBack','dzBackTitle','dzBackSub')" />
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="2" style="flex-shrink:0;"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="10" x2="17" y2="10"/><line x1="7" y1="14" x2="13" y2="14"/></svg>
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="dz-svg" style="flex-shrink:0;"><rect x="3" y="5" width="18" height="14" rx="2"/><line x1="7" y1="10" x2="17" y2="10"/><line x1="7" y1="14" x2="13" y2="14"/></svg>
           <div>
             <div class="dz-title" id="dzBackTitle">Foto do VERSO</div>
             <div class="dz-sub" id="dzBackSub">Montamos os dois lados em 1 folha A4</div>
@@ -111,21 +126,21 @@
 
       <div id="panelScan" class="hidden">
         <div class="field">
-          <label for="scanMode">Serviço desejado</label>
+          <label for="scanMode">O que você deseja fazer?</label>
           <select id="scanMode" onchange="updateScanUI()">
-            <option value="XEROX">Tirar Xerox (Imprimir no papel A4)</option>
+            <option value="XEROX">Copiar Folha (Imprimir em papel A4)</option>
             <option value="SCAN_PDF">Digitalizar (Baixar PDF no celular)</option>
           </select>
         </div>
         <div class="field" id="scanSourceWrap">
           <label for="scanSource">Onde está a folha?</label>
           <select id="scanSource" onchange="updateScanUI()">
-            <option value="Feeder">Alimentador Superior / ADF (várias folhas)</option>
-            <option value="Platen">No Vidro (1 folha por vez)</option>
+            <option value="Feeder">Alimentador superior (várias folhas)</option>
+            <option value="Platen">No vidro (1 folha por vez)</option>
           </select>
         </div>
         <div class="field hidden" id="scanColorWrap">
-          <label for="scanColor">Cor do PDF</label>
+          <label for="scanColor">Cor do documento</label>
           <select id="scanColor">
             <option value="RGB24">Colorido</option>
             <option value="Grayscale8">Preto e Branco</option>
@@ -133,8 +148,8 @@
         </div>
         <label class="switch-row hidden" id="scanDuplexWrap">
           <div>
-            <span>Ler frente e verso</span>
-            <small>Digitaliza os dois lados das folhas no ADF</small>
+            <span>Ler Frente e Verso</span>
+            <small>Lê os dois lados das folhas no alimentador superior</small>
           </div>
           <input id="scanAdfDuplex" type="checkbox" class="switch" />
         </label>
@@ -143,7 +158,7 @@
           <input id="scanPresenceCode" type="text" inputmode="numeric" maxlength="4" placeholder="Ex.: 4821" />
         </div>
         <div class="tip" id="scanTip"></div>
-        <button id="btnStartScan" class="btn btn-primary" onclick="runScan(false)">Escanear Agora</button>
+        <button id="btnStartScan" class="btn btn-primary" onclick="runScan(false)">Ler Folha Agora</button>
       </div>
 
       <div id="uploadErr" class="msg-err"></div>
@@ -155,10 +170,10 @@
         <strong id="scanMoreInfo" style="font-size:0.95rem;">1 página lida</strong>
       </div>
       <div class="tip">
-        Quer adicionar o verso ou outra página? Troque o papel no vidro e toque em <strong>+ Escanear outra página</strong>.
+        Quer adicionar o verso ou outra página? Troque o papel no vidro e toque em <strong>+ Ler outra página</strong>.
       </div>
       <div style="display:grid; gap:10px;">
-        <button id="btnScanAdd" class="btn btn-accent" onclick="runScan(true)">+ Escanear outra página</button>
+        <button id="btnScanAdd" class="btn btn-accent" onclick="runScan(true)">+ Ler outra página</button>
         <button class="btn btn-primary" onclick="finishScanToConfig()">Finalizar e ver valor</button>
         <button class="btn btn-ghost" onclick="resetFlow()">Cancelar</button>
       </div>
@@ -167,7 +182,7 @@
 
     <div id="stepConfig" class="card hidden">
       <div style="display:flex; align-items:center; gap:10px; margin-bottom:14px;">
-        <div style="width:36px; height:36px; border-radius:10px; background:var(--accent-soft); display:grid; place-items:center; color:#60a5fa; flex-shrink:0;">
+        <div class="file-badge">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
         </div>
         <div style="min-width:0;">
@@ -186,14 +201,14 @@
               <span class="swatch swatch-bw"></span>
               <div>
                 <strong>Preto e Branco</strong>
-                <small id="lblPriceBw">Econômico</small>
+                <small id="lblPriceBw" class="num">Econômico</small>
               </div>
             </button>
             <button type="button" id="btnColorRgb" class="color-opt" onclick="setColorMode('color')">
               <span class="swatch swatch-rgb"></span>
               <div>
                 <strong>Colorido</strong>
-                <small id="lblPriceColor">Alta definição</small>
+                <small id="lblPriceColor" class="num">Alta definição</small>
               </div>
             </button>
           </div>
@@ -220,7 +235,7 @@
 
         <label class="switch-row" id="duplexWrap">
           <div>
-            <span>Frente e verso (Duplex)</span>
+            <span>Frente e Verso</span>
             <small>Economiza papel imprimindo dos dois lados</small>
           </div>
           <input id="cfgDuplex" type="checkbox" class="switch" onchange="recalcQuote()" />
@@ -246,14 +261,14 @@
       <div style="font-size:0.8rem; color:var(--muted); text-transform:uppercase; letter-spacing:0.05em;">Pague via Pix</div>
       <div class="summary-price" id="pixAmount" style="margin:4px 0 12px;">R$ 0,00</div>
 
-      <div style="font-size:0.84rem; color:var(--muted); margin:0 0 14px; line-height:1.45;">
+      <div style="font-size:0.84rem; color:var(--muted); margin:0 0 14px; line-height:1.5;">
         1. Toque em <strong>Copiar código Pix</strong><br/>
         2. Abra o app do seu banco em <strong>Pix Copia e Cola</strong><br/>
         3. Cole e confirme — a impressão sai na hora
       </div>
 
       <div style="display:grid; gap:9px; margin-bottom:10px;">
-        <button id="btnCopyPix" class="btn btn-primary" onclick="copyPix()">Copiar código Pix (Copia e Cola)</button>
+        <button id="btnCopyPix" class="btn btn-primary" onclick="copyPix()">Copiar código Pix</button>
         <button id="btnMockPay" class="btn btn-accent hidden" onclick="simularPagamento()">
           Simular Pagamento (Modo Teste)
         </button>
@@ -265,7 +280,7 @@
         <summary style="cursor:pointer; font-size:0.82rem; color:var(--muted); padding:6px;">
           Outra pessoa vai pagar? Mostrar QR Code
         </summary>
-        <div style="margin-top:10px;">
+        <div style="margin-top:12px;">
           <div class="qr-card" id="pixQrSvg"></div>
         </div>
       </details>
@@ -294,7 +309,7 @@
         <div id="stPrivacy" class="pill ok hidden" style="justify-content:center; padding:8px 12px;">
           <span class="dot"></span>Arquivo apagado por privacidade (LGPD)
         </div>
-        <a id="btnSupportWa" class="btn btn-ghost hidden" href="#" target="_blank" rel="noopener" style="font-size:0.84rem; color:#86efac; border-color:rgba(16,185,129,0.35);">
+        <a id="btnSupportWa" class="btn btn-ghost btn-wa hidden" href="#" target="_blank" rel="noopener">
           Precisa de ajuda? Falar no WhatsApp
         </a>
         <button id="btnNewPrint" class="btn btn-ghost hidden" onclick="resetFlow()">Fazer outro pedido</button>
