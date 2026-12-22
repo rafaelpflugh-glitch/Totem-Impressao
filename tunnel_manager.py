@@ -42,7 +42,7 @@ class QuickTunnelManager:
         self.status = "Conectando túnel 4G..."
         try:
             self._proc = subprocess.Popen(
-                [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self.local_port}"],
+                [exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{self.local_port}"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

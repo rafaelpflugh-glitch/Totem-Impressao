@@ -1,7 +1,9 @@
+from contextlib import contextmanager
+import secrets
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 DB_PATH = Path(__file__).parent / "totem.db"
 
@@ -12,8 +14,11 @@ DEFAULT_SETTINGS: Dict[str, str] = {
     "snmp_community": "public",
     "print_protocol": "ipp",
     "duplex_counter_mode": "per_face",
+    "printer_supports_color": "0",
     "price_first_page": "1.50",
     "price_extra_page": "0.75",
+    "price_color_first_page": "3.50",
+    "price_color_extra_page": "2.00",
     "price_scan_page": "0.50",
     "revenue_share_pct": "20.0",
     "admin_pin": "1234",
@@ -29,7 +34,16 @@ DEFAULT_SETTINGS: Dict[str, str] = {
     "public_base_url": "",
     "keep_awake_enabled": "0",
     "machine_mode": "ONLINE",
+    "maintenance_mode": "0",
+    "support_whatsapp": "",
     "last_audited_counter": "",
+    "last_daily_summary_date": "",
+    "require_scan_presence_code": "0",
+    "allow_flatbed": "0",
+    "presence_secret": "",
+    "pix_expire_minutes": "10",
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
 }
 
 
@@ -37,11 +51,19 @@ def now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def get_conn() -> sqlite3.Connection:
+@contextmanager
+def get_conn() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(DB_PATH, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -65,12 +87,14 @@ def init_db() -> None:
                 selected_pages INTEGER NOT NULL,
                 copies INTEGER NOT NULL,
                 duplex INTEGER NOT NULL,
+                color_mode TEXT DEFAULT 'bw',
                 total_billable_pages INTEGER NOT NULL,
                 amount REAL NOT NULL,
                 status TEXT NOT NULL,
                 pix_txid TEXT,
                 pix_e2e_id TEXT DEFAULT '',
                 pix_code TEXT,
+                download_token TEXT DEFAULT '',
                 count_before INTEGER,
                 count_after INTEGER,
                 actual_delta INTEGER DEFAULT 0,
@@ -105,10 +129,21 @@ def init_db() -> None:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
         if "pix_e2e_id" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN pix_e2e_id TEXT DEFAULT ''")
+        if "color_mode" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN color_mode TEXT DEFAULT 'bw'")
+        if "download_token" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN download_token TEXT DEFAULT ''")
 
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
                 "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v)
+            )
+        row_sec = conn.execute("SELECT value FROM settings WHERE key = 'presence_secret'").fetchone()
+        if not row_sec or not str(row_sec["value"]).strip():
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('presence_secret', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (secrets.token_hex(16),),
             )
 
 
@@ -142,9 +177,9 @@ def create_job(job: Dict[str, Any]) -> None:
             """
             INSERT INTO jobs (
                 id, machine_id, created_at, updated_at, filename, job_type,
-                orig_pages, page_range, selected_pages, copies, duplex,
-                total_billable_pages, amount, status, message
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                orig_pages, page_range, selected_pages, copies, duplex, color_mode,
+                total_billable_pages, amount, status, download_token, message
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job["id"],
@@ -158,12 +193,33 @@ def create_job(job: Dict[str, Any]) -> None:
                 job["selected_pages"],
                 job["copies"],
                 1 if job["duplex"] else 0,
+                job.get("color_mode", "bw"),
                 job["total_billable_pages"],
                 job["amount"],
                 job["status"],
+                job.get("download_token", ""),
                 job.get("message", ""),
             ),
         )
+
+
+def recover_stuck_jobs() -> int:
+    """Marca jobs presos em PAID/PRINTING apos queda do processo como PENDING_AUDIT."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'PENDING_AUDIT',
+                updated_at = ?,
+                message = CASE
+                    WHEN message = '' THEN 'Servidor reiniciado durante impressao — verificar fisicamente.'
+                    ELSE message || ' | Reinicio detectado (PENDING_AUDIT)'
+                END
+            WHERE status IN ('PAID', 'PRINTING')
+            """,
+            (now_iso(),),
+        )
+        return int(cur.rowcount or 0)
 
 
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
@@ -186,6 +242,46 @@ def claim_job_paid(job_id: str, message: str, e2e_id: str = "") -> bool:
             SET status = 'PAID', updated_at = ?, message = ?,
                 pix_e2e_id = CASE WHEN ? != '' THEN ? ELSE pix_e2e_id END
             WHERE id = ? AND status = 'AWAITING_PAYMENT'
+            """,
+            (now_iso(), message, e2e_id, e2e_id, job_id),
+        )
+        return cur.rowcount == 1
+
+
+def expire_stale_awaiting_jobs(expire_minutes: int = 10) -> List[str]:
+    """Expira pedidos AWAITING_PAYMENT antigos para evitar impressão após limpeza do arquivo."""
+    mins = max(2, int(expire_minutes or 10))
+    cutoff = (datetime.now() - timedelta(minutes=mins)).strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id FROM jobs WHERE status = 'AWAITING_PAYMENT' AND updated_at < ?",
+            (cutoff,),
+        ).fetchall()
+        ids = [str(r["id"]) for r in rows]
+        if ids:
+            now_s = now_iso()
+            for jid in ids:
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'EXPIRED', updated_at = ?,
+                        message = 'Pix expirado por tempo limite.'
+                    WHERE id = ? AND status = 'AWAITING_PAYMENT'
+                    """,
+                    (now_s, jid),
+                )
+        return ids
+
+
+def claim_late_payment_refund(job_id: str, message: str, e2e_id: str = "") -> bool:
+    """Trava atomicamente um job EXPIRED para disparo único de estorno por pagamento atrasado."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'LATE_PAYMENT_REFUND', updated_at = ?, message = ?,
+                pix_e2e_id = CASE WHEN ? != '' THEN ? ELSE pix_e2e_id END
+            WHERE id = ? AND status = 'EXPIRED'
             """,
             (now_iso(), message, e2e_id, e2e_id, job_id),
         )
@@ -392,6 +488,10 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
             "SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'REFUND_ERROR'"
         ).fetchone()
 
+        pending_aud = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'PENDING_AUDIT'"
+        ).fetchone()
+
         w_m, p_m = _where("started_at", "active = 0")
         maint = conn.execute(
             f"SELECT COALESCE(SUM(delta_pages), 0) AS pages FROM maintenance_logs {w_m}",
@@ -448,6 +548,7 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
             "refunded_jobs": int(refunds["cnt"]),
             "refunded_amount": round(float(refunds["total"]), 2),
             "refund_error_count": int(ref_err["cnt"]),
+            "pending_audit_count": int(pending_aud["cnt"]),
             "maintenance_pages": int(maint["pages"]),
             "deviation_pages": int(dev["pages"]),
         },

@@ -228,16 +228,47 @@ class PrinterSnapshot:
     error_flags: List[str] = field(default_factory=list)
     critical_alerts: List[str] = field(default_factory=list)
     supplies: Dict[str, Optional[int]] = field(default_factory=dict)
+    is_color: bool = False
     can_accept_job: bool = False
     block_reason: str = ""
 
 
+def _detect_color_from_supplies(supplies: Dict[str, Optional[int]]) -> bool:
+    """Detecta impressora colorida pela presença de suprimentos Ciano/Magenta/Amarelo."""
+    joined = " ".join(supplies.keys()).lower()
+    hits = 0
+    for group in (
+        ("cyan", "ciano"),
+        ("magenta",),
+        ("yellow", "amarelo", "amarel"),
+    ):
+        if any(tok in joined for tok in group):
+            hits += 1
+    return hits >= 2
+
+
 def _as_text(val: Any) -> str:
     if isinstance(val, (bytes, bytearray)):
+        raw = bytes(val).strip(b"\x00 ")
+        if not raw:
+            return ""
         try:
-            return val.decode("utf-8").strip("\x00 ").strip()
+            text = raw.decode("utf-8")
+            # Corrige eventual mojibake UTF-8 gravado/lido duas vezes
+            if "Ã" in text and any(seq in text for seq in ("Ã§", "Ã£", "Ã©", "Ã¡", "Ã³", "Ãº", "Ã­", "Ãµ")):
+                try:
+                    return text.encode("latin-1").decode("utf-8").strip()
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    pass
+            return text.strip()
         except UnicodeDecodeError:
-            return val.decode("latin-1", errors="ignore").strip("\x00 ").strip()
+            # Lexmark e algumas impressoras enviam strings PT-BR em CP850/OEM (ex.: 0x87=ç, 0xc6=ã)
+            if any(0x80 <= b <= 0x9F or b in (0xA0, 0xA1, 0xA2, 0xA3, 0xC6, 0xE4) for b in raw):
+                try:
+                    return raw.decode("cp850").strip()
+                except UnicodeDecodeError:
+                    pass
+            return raw.decode("latin-1", errors="ignore").strip()
     return str(val or "").strip()
 
 
@@ -317,6 +348,7 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
         error_flags=error_flags,
         critical_alerts=critical_alerts,
         supplies=supplies,
+        is_color=_detect_color_from_supplies(supplies),
         can_accept_job=can_accept,
         block_reason=reason,
     )

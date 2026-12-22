@@ -1,3 +1,4 @@
+import hmac
 import io
 import json
 import socket
@@ -5,11 +6,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 import qrcode
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from PIL import Image, ImageDraw, ImageFont
 
 import database as db
+import security
 
 BASE_DIR = Path(__file__).parent
 
@@ -175,9 +177,12 @@ def render_visor_image(cfg: Dict[str, Any], client_url: str, show_guides: bool =
             items.append(("text", b, f_bul, int(25 * scale), (203, 213, 225)))
 
     footer = str(cfg.get("footer") or "").strip()
+    if db.get_setting("require_scan_presence_code", "0") == "1":
+        code, _ = security.current_presence_code(db.get_setting("presence_secret", ""))
+        footer = f"{footer} | Cod. Scanner: {code}" if footer else f"Cod. Scanner: {code}"
     if footer:
         items.append(("spacer", int(8 * scale)))
-        items.append(("text", footer[:34], f_foot, int(22 * scale), (143, 155, 179)))
+        items.append(("text", footer[:42], f_foot, int(22 * scale), (143, 155, 179)))
 
     total_h = sum(it[1] if it[0] == "spacer" else it[3] for it in items)
     y = safe_top + max(0, (safe_h - total_h) // 2)
@@ -506,25 +511,34 @@ VISOR_HTML = r"""<!DOCTYPE html>
 def create_router(get_client_url: Callable[[], str]) -> APIRouter:
     router = APIRouter()
 
-    def _check_pin(pin_val: Optional[str]) -> None:
-        if not pin_val or pin_val != db.get_setting("admin_pin", "1234"):
+    def _check_pin(pin_val: Optional[str], request: Request) -> None:
+        ip = security.get_client_ip(request)
+        security.pin_guard.assert_not_locked("admin", ip)
+        expected = db.get_setting("admin_pin", "1234")
+        if not pin_val or not hmac.compare_digest(pin_val, expected):
+            security.pin_guard.record_failure("admin", ip)
             raise HTTPException(401, "PIN inválido")
+        security.pin_guard.record_success("admin", ip)
 
     @router.get("/visor", response_class=HTMLResponse)
     def visor_page() -> str:
         return VISOR_HTML
 
     @router.get("/api/visor/config")
-    def get_config(x_admin_pin: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-        _check_pin(x_admin_pin)
+    def get_config(
+        request: Request,
+        x_admin_pin: Optional[str] = Header(default=None),
+    ) -> Dict[str, Any]:
+        _check_pin(x_admin_pin, request)
         return load_visor_config()
 
     @router.post("/api/visor/config")
     def post_config(
         payload: Dict[str, Any],
+        request: Request,
         x_admin_pin: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _check_pin(x_admin_pin)
+        _check_pin(x_admin_pin, request)
         cfg = save_visor_config(payload)
         try:
             sync_local_files(cfg, get_client_url())
@@ -534,13 +548,14 @@ def create_router(get_client_url: Callable[[], str]) -> APIRouter:
 
     @router.get("/api/visor/image")
     def get_image(
+        request: Request,
         fmt: str = Query(default="png"),
         guides: int = Query(default=0),
         download: int = Query(default=0),
         pin: Optional[str] = Query(default=None),
         x_admin_pin: Optional[str] = Header(default=None),
     ) -> Response:
-        _check_pin(x_admin_pin or pin)
+        _check_pin(x_admin_pin or pin, request)
         cfg = load_visor_config()
         url = get_client_url()
         img = render_visor_image(cfg, url, show_guides=bool(guides))
@@ -571,9 +586,10 @@ def create_router(get_client_url: Callable[[], str]) -> APIRouter:
     @router.post("/api/visor/pjl")
     def post_pjl(
         payload: Dict[str, Any],
+        request: Request,
         x_admin_pin: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
-        _check_pin(x_admin_pin)
+        _check_pin(x_admin_pin, request)
         cfg = load_visor_config()
         ip = db.get_setting("printer_ip", "").strip()
         if not ip:

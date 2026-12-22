@@ -1,7 +1,8 @@
 import io
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import urljoin
 
 import requests
@@ -12,11 +13,110 @@ from pypdf import PdfReader, PdfWriter
 A4_ESCL_W = 2480
 A4_ESCL_H = 3508
 
+ADF_ALERT_MESSAGES = {
+    "ScannerAdfJam": (
+        "Papel atolado no alimentador superior (ADF). "
+        "Retire a folha com cuidado ou avise o suporte."
+    ),
+    "ScannerAdfCoverOpen": (
+        "Tampa do alimentador superior (ADF) aberta. "
+        "Feche bem a tampa e tente novamente."
+    ),
+    "ScannerAdfMispick": (
+        "O alimentador não conseguiu puxar a folha. "
+        "Alinhe o papel (sem grampos) e tente novamente."
+    ),
+}
+
+
+class ScanError(RuntimeError):
+    """Erro estruturado do fluxo eSCL com código HTTP e flag de alerta operacional."""
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        code: str = "SCAN_ERROR",
+        alert_admin: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.alert_admin = alert_admin
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def parse_scanner_status_xml(xml_bytes: bytes) -> Tuple[str, str]:
+    """Extrai (State, AdfState) do XML de /eSCL/ScannerStatus ignorando namespaces."""
+    state = ""
+    adf_state = ""
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError:
+        return state, adf_state
+
+    for elem in root.iter():
+        name = _local_tag(elem.tag)
+        txt = (elem.text or "").strip()
+        if name == "State" and not state and txt:
+            state = txt
+        elif name == "AdfState" and not adf_state and txt:
+            adf_state = txt
+    return state, adf_state
+
+
+def check_escl_adf_status(ip: str, timeout: float = 8.0) -> Tuple[str, str]:
+    """Pré-checagem do sensor ADF em /eSCL/ScannerStatus antes de girar o motor."""
+    base_url = f"http://{ip.strip()}"
+    try:
+        resp = requests.get(f"{base_url}/eSCL/ScannerStatus", timeout=timeout)
+    except requests.RequestException as exc:
+        raise ScanError(
+            f"Sem comunicação com o scanner ({ip}): {exc}",
+            status_code=502,
+            code="SCANNER_UNREACHABLE",
+            alert_admin=False,
+        ) from exc
+
+    if resp.status_code != 200 or not resp.content:
+        return "", ""
+
+    state, adf_state = parse_scanner_status_xml(resp.content)
+
+    if adf_state == "ScannerAdfEmpty":
+        raise ScanError(
+            "Coloque a folha no alimentador superior com o texto para cima até encostar no fundo e tente novamente.",
+            status_code=409,
+            code="ScannerAdfEmpty",
+            alert_admin=False,
+        )
+
+    if adf_state in ADF_ALERT_MESSAGES:
+        raise ScanError(
+            ADF_ALERT_MESSAGES[adf_state],
+            status_code=409,
+            code=adf_state,
+            alert_admin=True,
+        )
+
+    if state == "Processing":
+        raise ScanError(
+            "Scanner ocupado no momento. Aguarde alguns segundos e tente novamente.",
+            status_code=503,
+            code="SCANNER_BUSY",
+            alert_admin=False,
+        )
+
+    return state, adf_state
+
 
 def _build_scan_xml(
-    source: str = "Platen",
+    source: str = "Feeder",
     color_mode: str = "Grayscale8",
-    dpi: int = 200,
+    dpi: int = 300,
     adf_duplex: bool = False,
 ) -> bytes:
     is_feeder = source == "Feeder"
@@ -47,16 +147,22 @@ def _build_scan_xml(
 
 def scan_from_escl(
     ip: str,
-    source: str = "Platen",
+    source: str = "Feeder",
     color_mode: str = "Grayscale8",
-    dpi: int = 200,
+    dpi: int = 300,
     adf_duplex: bool = False,
     timeout_seconds: float = 60.0,
 ) -> List[bytes]:
-    """Aciona o scanner da Lexmark via eSCL (AirScan) e devolve 1 JPEG por página."""
+    """Aciona o scanner da multifuncional via eSCL (AirScan) e devolve 1 JPEG por página."""
     base_url = f"http://{ip.strip()}"
+    norm_source = "Feeder" if source == "Feeder" else "Platen"
+
+    # Pré-checagem do sensor físico do ADF antes de abrir sessão de scan
+    if norm_source == "Feeder":
+        check_escl_adf_status(ip)
+
     payload = _build_scan_xml(
-        source=source,
+        source=norm_source,
         color_mode=color_mode,
         dpi=dpi,
         adf_duplex=adf_duplex,
@@ -70,22 +176,47 @@ def scan_from_escl(
             timeout=15,
         )
     except requests.RequestException as exc:
-        raise RuntimeError(f"Sem comunicação com o scanner ({ip}): {exc}") from exc
+        raise ScanError(
+            f"Sem comunicação com o scanner ({ip}): {exc}",
+            status_code=502,
+            code="SCANNER_UNREACHABLE",
+        ) from exc
 
     if resp.status_code == 409:
-        if source == "Feeder":
-            raise RuntimeError(
-                "Nenhuma folha detectada no alimentador superior (ADF). Coloque o papel ou mude para 'No Vidro'."
+        if norm_source == "Feeder":
+            # Reconsulta o sensor para diferenciar ADF vazio de atolamento/tampa aberta
+            check_escl_adf_status(ip)
+            raise ScanError(
+                "Coloque a folha no alimentador superior com o texto para cima até encostar no fundo e tente novamente.",
+                status_code=409,
+                code="ScannerAdfEmpty",
+                alert_admin=False,
             )
-        raise RuntimeError("Scanner ocupado ou com tampa/ADF em erro. Verifique o documento.")
+        raise ScanError(
+            "Scanner ocupado ou com tampa em erro. Verifique o documento.",
+            status_code=409,
+            code="SCANNER_CONFLICT",
+        )
     if resp.status_code == 503:
-        raise RuntimeError("Scanner temporariamente ocupado. Aguarde alguns segundos e tente de novo.")
+        raise ScanError(
+            "Scanner temporariamente ocupado. Aguarde alguns segundos e tente de novo.",
+            status_code=503,
+            code="SCANNER_BUSY",
+        )
     if resp.status_code not in (200, 201):
-        raise RuntimeError(f"Scanner recusou iniciar ({resp.status_code}): {resp.text[:160]}")
+        raise ScanError(
+            f"Scanner recusou iniciar ({resp.status_code}): {resp.text[:160]}",
+            status_code=502,
+            code="SCAN_START_FAILED",
+        )
 
     loc = resp.headers.get("Location", "").strip()
     if not loc:
-        raise RuntimeError("Scanner não retornou o endereço do trabalho eSCL (Location vazio).")
+        raise ScanError(
+            "Scanner não retornou o endereço do trabalho eSCL (Location vazio).",
+            status_code=502,
+            code="MISSING_LOCATION",
+        )
     job_url = urljoin(f"{base_url}/", loc).rstrip("/")
 
     pages: List[bytes] = []
@@ -98,20 +229,56 @@ def scan_from_escl(
             if doc_resp.status_code == 200 and doc_resp.content:
                 pages.append(doc_resp.content)
                 # No vidro só existe 1 folha por acionamento
-                if source != "Feeder":
+                if norm_source != "Feeder":
                     break
                 continue
 
             if doc_resp.status_code == 503:
-                # Scanner ainda puxando/processando a folha
+                # Scanner puxando folha ou pausado por atolamento no meio do lote
+                if norm_source == "Feeder":
+                    try:
+                        st_resp = requests.get(f"{base_url}/eSCL/ScannerStatus", timeout=5)
+                        if st_resp.status_code == 200 and st_resp.content:
+                            _, adf_st = parse_scanner_status_xml(st_resp.content)
+                            if adf_st in ADF_ALERT_MESSAGES:
+                                raise ScanError(
+                                    ADF_ALERT_MESSAGES[adf_st],
+                                    status_code=409,
+                                    code=adf_st,
+                                    alert_admin=True,
+                                )
+                    except ScanError:
+                        raise
+                    except requests.RequestException:
+                        pass
                 time.sleep(0.8)
                 continue
 
             if doc_resp.status_code == 404:
-                # Fim das folhas no ADF
+                # Fim das folhas no ADF — confirma se não parou por atolamento no meio do lote
+                if norm_source == "Feeder":
+                    try:
+                        st_resp = requests.get(f"{base_url}/eSCL/ScannerStatus", timeout=5)
+                        if st_resp.status_code == 200 and st_resp.content:
+                            _, adf_st = parse_scanner_status_xml(st_resp.content)
+                            if adf_st in ADF_ALERT_MESSAGES:
+                                raise ScanError(
+                                    ADF_ALERT_MESSAGES[adf_st],
+                                    status_code=409,
+                                    code=adf_st,
+                                    alert_admin=True,
+                                )
+                    except ScanError:
+                        raise
+                    except requests.RequestException:
+                        pass
                 break
 
-            raise RuntimeError(f"Erro ao receber página do scanner ({doc_resp.status_code}).")
+            raise ScanError(
+                f"Erro ao receber página do scanner ({doc_resp.status_code}).",
+                status_code=502,
+                code="NEXT_DOC_ERROR",
+            )
     finally:
         try:
             requests.delete(job_url, timeout=5)
@@ -119,11 +286,14 @@ def scan_from_escl(
             pass
 
     if not pages:
-        if source == "Feeder":
-            raise RuntimeError(
-                "Nenhuma folha foi puxada pelo alimentador (ADF). Verifique se o papel está bem encaixado."
+        if norm_source == "Feeder":
+            raise ScanError(
+                "Coloque a folha no alimentador superior com o texto para cima até encostar no fundo e tente novamente.",
+                status_code=409,
+                code="ScannerAdfEmpty",
+                alert_admin=False,
             )
-        raise RuntimeError("Nenhuma imagem foi retornada pelo scanner.")
+        raise ScanError("Nenhuma imagem foi retornada pelo scanner.", status_code=502)
 
     return pages
 
@@ -133,7 +303,7 @@ def images_to_pdf_append(
     dst_pdf: Path,
     existing_pdf: Optional[Path] = None,
     enhance_bw: bool = False,
-    dpi: float = 200.0,
+    dpi: float = 300.0,
 ) -> int:
     """Converte as imagens escaneadas para PDF A4 e anexa a um PDF existente (se houver)."""
     new_buf = io.BytesIO()

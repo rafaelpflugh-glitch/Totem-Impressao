@@ -6,14 +6,36 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Set
 
 from snmp_monitor import read_printer_snapshot
+
+# Flags recuperáveis fisicamente pelo cliente/lojista durante o job
+RECOVERABLE_FLAGS: Set[str] = {
+    "doorOpen",
+    "inputTrayMissing",
+    "inputTrayEmpty",
+    "noPaper",
+    "outputFull",
+}
+# Flags fatais que exigem intervenção técnica imediata
+FATAL_BLOCKING_FLAGS: Set[str] = {
+    "jammed",
+    "noToner",
+    "markerSupplyMissing",
+    "serviceRequested",
+}
+
+POLL_INTERVAL_SECONDS = 1.5
+RECOVERY_BUDGET_SECONDS = 90.0       # teto ACUMULADO (evita golpe do abre-e-fecha)
+IDLE_SETTLE_SECONDS = 14.0           # janela p/ delay do contador SNMP pós-idle
+FINAL_CONFIRM_DELAY_SECONDS = 2.0    # releitura final antes de declarar COUNTER_MISMATCH
+MAX_WARMUP_EXTENSION_SECONDS = 45.0  # tolerância extra p/ calibração/warmup (ex.: colorida)
 
 
 @dataclass
 class PrintAuditResult:
-    status: str  # SUCCESS | JAM_OR_ERROR | COUNTER_MISMATCH | SEND_ERROR | PRINTER_BLOCKED
+    status: str  # SUCCESS | JAM_OR_ERROR | COUNTER_MISMATCH | SEND_ERROR | PRINTER_BLOCKED | PENDING_AUDIT
     message: str
     count_before: Optional[int] = None
     count_after: Optional[int] = None
@@ -38,10 +60,23 @@ def find_ghostscript() -> Optional[str]:
     return None
 
 
-def _convert_pdf_to_ps(pdf_path: Path, dst_ps: Path) -> None:
+def _convert_pdf_to_ps(pdf_path: Path, dst_ps: Path, color_mode: str = "bw") -> None:
     gs = find_ghostscript()
     if not gs:
         raise RuntimeError("Ghostscript nao encontrado no sistema.")
+
+    is_color = (color_mode or "bw").lower() == "color"
+    color_flags = (
+        [
+            "-sColorConversionStrategy=sRGB",
+            "-dProcessColorModel=/DeviceRGB",
+        ]
+        if is_color
+        else [
+            "-sColorConversionStrategy=Gray",
+            "-dProcessColorModel=/DeviceGray",
+        ]
+    )
 
     cmd = [
         gs,
@@ -50,12 +85,12 @@ def _convert_pdf_to_ps(pdf_path: Path, dst_ps: Path) -> None:
         "-dSAFER",
         "-sDEVICE=ps2write",
         "-r600",
-        "-sColorConversionStrategy=Gray",
-        "-dProcessColorModel=/DeviceGray",
+        *color_flags,
         "-dDownsampleColorImages=false",
         "-dDownsampleGrayImages=false",
         "-dDownsampleMonoImages=false",
         "-dJPEGQ=95",
+        "-dMaxBitmap=67108864",
         "-sPAPERSIZE=a4",
         "-dFIXEDMEDIA",
         "-dPDFFitPage",
@@ -63,7 +98,7 @@ def _convert_pdf_to_ps(pdf_path: Path, dst_ps: Path) -> None:
         str(pdf_path),
     ]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
     if proc.returncode != 0 or not dst_ps.exists() or dst_ps.stat().st_size == 0:
         err = (proc.stderr or proc.stdout or "erro desconhecido").strip()
         raise RuntimeError(f"Ghostscript falhou ao gerar PostScript: {err[:220]}")
@@ -79,7 +114,13 @@ def _send_raw_9100(ip: str, payload: bytes, copies: int = 1, timeout: float = 45
             time.sleep(0.4)
 
 
-def _wrap_pjl(body: bytes, language: str, job_name: str, duplex: bool) -> bytes:
+def _wrap_pjl(
+    body: bytes,
+    language: str,
+    job_name: str,
+    duplex: bool,
+    color_mode: str = "bw",
+) -> bytes:
     uel = "\x1b%-12345X"
     safe_name = "".join(c for c in job_name if c.isalnum() or c in "-_")[:24] or "TOTEM"
     duplex_cmd = (
@@ -87,12 +128,18 @@ def _wrap_pjl(body: bytes, language: str, job_name: str, duplex: bool) -> bytes:
         if duplex
         else "@PJL SET DUPLEX=OFF\r\n"
     )
+    render_cmd = (
+        "@PJL SET RENDERMODE=COLOR\r\n"
+        if (color_mode or "bw").lower() == "color"
+        else "@PJL SET RENDERMODE=GRAYSCALE\r\n"
+    )
     header = (
         uel
         + f'@PJL JOB NAME="{safe_name}"\r\n'
         + "@PJL SET ECONOMODE=OFF\r\n"
         + "@PJL SET RESOLUTION=600\r\n"
         + "@PJL SET LIMAGEENHANCE=ON\r\n"
+        + render_cmd
         + duplex_cmd
         + f"@PJL ENTER LANGUAGE={language}\r\n"
     ).encode("ascii")
@@ -104,24 +151,57 @@ def _wrap_pjl(body: bytes, language: str, job_name: str, duplex: bool) -> bytes:
     return header + body + footer
 
 
+def _describe_recoverable_flags(flags: Set[str], remaining_sec: int) -> str:
+    rem = max(1, int(remaining_sec))
+    if flags & {"noPaper", "inputTrayEmpty"}:
+        return f"Sem papel na bandeja — aguardando reposição ({rem}s)..."
+    if "inputTrayMissing" in flags:
+        return f"Gaveta de papel aberta — feche a gaveta para continuar ({rem}s)..."
+    if "doorOpen" in flags:
+        return f"Tampa da impressora aberta — feche a tampa para continuar ({rem}s)..."
+    if "outputFull" in flags:
+        return f"Bandeja de saída cheia — retire as folhas para continuar ({rem}s)..."
+    return f"Aguardando recuperação física ({', '.join(sorted(flags))})..."
+
+
 def print_pdf_and_audit(
     ip: str,
     pdf_path: str,
     expected_pages: int = 1,
     copies: int = 1,
     duplex: bool = False,
+    color_mode: str = "bw",
     job_id: str = "",
     community: str = "public",
     protocol: str = "ipp",
     timeout_seconds: float = 120.0,
     duplex_counter_mode: str = "per_face",
+    on_progress: Optional[Callable[[str], None]] = None,
+    on_recoverable_alert: Optional[Callable[[Set[str]], None]] = None,
     **kwargs: Any,
 ) -> PrintAuditResult:
+    def _emit_progress(msg: str) -> None:
+        if on_progress:
+            try:
+                on_progress(msg)
+            except Exception:
+                pass
+
     src_pdf = Path(pdf_path)
     if not src_pdf.is_file():
         return PrintAuditResult(status="SEND_ERROR", message="Arquivo PDF ausente para envio.")
 
     snap_before = read_printer_snapshot(ip=ip, community=community)
+    # Se acabou de sair um job da fila e a máquina ainda está encerrando/aquecendo, aguarda até 15s
+    if not snap_before.can_accept_job and snap_before.online and snap_before.status in ("printing", "warmup") and not snap_before.error_flags:
+        _emit_progress("Aguardando impressora finalizar tarefa anterior...")
+        wait_until = time.monotonic() + 15.0
+        while time.monotonic() < wait_until and not snap_before.can_accept_job:
+            time.sleep(POLL_INTERVAL_SECONDS)
+            snap_before = read_printer_snapshot(ip=ip, community=community)
+            if snap_before.error_flags or not snap_before.online:
+                break
+
     if not snap_before.can_accept_job:
         return PrintAuditResult(
             status="PRINTER_BLOCKED",
@@ -137,20 +217,35 @@ def print_pdf_and_audit(
         pages_per_copy = max(1, int(expected_pages))
     expected_total = max(1, pages_per_copy * max(1, int(copies)))
 
+    norm_color = "color" if (color_mode or "bw").lower() == "color" else "bw"
+    color_label = "Colorido" if norm_color == "color" else "P&B"
     tmp_ps: Optional[Path] = None
-    mode_used = "PostScript 600DPI (Ghostscript)"
+    mode_used = f"PostScript 600DPI {color_label} (Ghostscript)"
 
+    _emit_progress("Preparando e enviando arquivo para a impressora...")
     try:
         if find_ghostscript():
             fd, ps_name = tempfile.mkstemp(prefix=f"totem_{job_id}_", suffix=".ps")
             os.close(fd)
             tmp_ps = Path(ps_name)
-            _convert_pdf_to_ps(src_pdf, tmp_ps)
-            payload = _wrap_pjl(tmp_ps.read_bytes(), "POSTSCRIPT", job_id or "TOTEM", duplex=duplex)
+            _convert_pdf_to_ps(src_pdf, tmp_ps, color_mode=norm_color)
+            payload = _wrap_pjl(
+                tmp_ps.read_bytes(),
+                "POSTSCRIPT",
+                job_id or "TOTEM",
+                duplex=duplex,
+                color_mode=norm_color,
+            )
             _send_raw_9100(ip, payload, copies=copies)
         else:
-            mode_used = "PDF + PJL (sem Ghostscript)"
-            payload = _wrap_pjl(src_pdf.read_bytes(), "PDF", job_id or "TOTEM", duplex=duplex)
+            mode_used = f"PDF + PJL {color_label} (sem Ghostscript)"
+            payload = _wrap_pjl(
+                src_pdf.read_bytes(),
+                "PDF",
+                job_id or "TOTEM",
+                duplex=duplex,
+                color_mode=norm_color,
+            )
             _send_raw_9100(ip, payload, copies=copies)
     except Exception as exc:
         return PrintAuditResult(
@@ -166,46 +261,84 @@ def print_pdf_and_audit(
             except OSError:
                 pass
 
-    deadline = time.monotonic() + max(timeout_seconds, expected_total * 15.0)
+    now_start = time.monotonic()
+    deadline = now_start + max(timeout_seconds, expected_total * 18.0)
+    prev_tick = now_start
     last_snap = snap_before
     seen_busy_or_delta = False
+    last_delta = 0
     idle_stable_since: Optional[float] = None
+    accumulated_recovery = 0.0
+    warmup_extension_used = 0.0
+    recovery_alert_sent: Set[str] = set()
     consecutive_offline = 0
     consecutive_fault = 0
 
+    _emit_progress("Arquivo recebido pela impressora — iniciando impressão...")
+
     while time.monotonic() < deadline:
-        time.sleep(1.5)
+        time.sleep(POLL_INTERVAL_SECONDS)
+        tick_now = time.monotonic()
+        dt = max(0.0, tick_now - prev_tick)
+        prev_tick = tick_now
+
         snap = read_printer_snapshot(ip=ip, community=community)
 
         if not snap.online:
             consecutive_offline += 1
             if consecutive_offline >= 4:
+                last_d = (
+                    (last_snap.life_count - count_before)
+                    if (last_snap.life_count is not None and count_before is not None)
+                    else 0
+                )
                 return PrintAuditResult(
-                    status="JAM_OR_ERROR",
-                    message="Impressora ficou offline por varios ciclos durante a impressao.",
+                    status="PENDING_AUDIT",
+                    message=(
+                        "Impressora ficou offline apos envio do trabalho. "
+                        "Marcado para auditoria tecnica (sem estorno automatico)."
+                    ),
                     count_before=count_before,
                     count_after=last_snap.life_count,
+                    actual_delta=max(0, last_d),
                 )
             continue
 
         consecutive_offline = 0
         last_snap = snap
 
-        blocking_flags = set(snap.error_flags or []) & {
-            "jammed",
-            "noPaper",
-            "doorOpen",
-            "noToner",
-            "serviceRequested",
-            "inputTrayMissing",
-        }
-        if blocking_flags:
+        delta = (
+            (snap.life_count - count_before)
+            if (snap.life_count is not None and count_before is not None)
+            else 0
+        )
+
+        # Regra anti-fraude: se todas as folhas esperadas ja sairam, retorna SUCCESS antes de qualquer flag
+        if delta >= expected_total:
+            return PrintAuditResult(
+                status="SUCCESS",
+                message=f"Impresso e auditado via {mode_used} (+{delta} pag.).",
+                count_before=count_before,
+                count_after=snap.life_count,
+                actual_delta=delta,
+            )
+
+        # Se o contador avançou desde o último ciclo, reseta o timer de assentamento idle
+        if delta > last_delta:
+            last_delta = delta
+            seen_busy_or_delta = True
+            idle_stable_since = None
+
+        err_set = set(snap.error_flags or [])
+        fatal_flags = err_set & FATAL_BLOCKING_FLAGS
+        recoverable_flags = err_set & RECOVERABLE_FLAGS
+
+        if fatal_flags:
             consecutive_fault += 1
             if consecutive_fault >= 2:
-                delta = (snap.life_count - count_before) if (snap.life_count is not None and count_before is not None) else 0
                 return PrintAuditResult(
                     status="JAM_OR_ERROR",
-                    message=f"Falha fisica detectada durante a impressao: {', '.join(sorted(blocking_flags))}",
+                    message=f"Falha fisica detectada durante a impressao: {', '.join(sorted(fatal_flags))}",
                     count_before=count_before,
                     count_after=snap.life_count,
                     actual_delta=max(0, delta),
@@ -213,28 +346,79 @@ def print_pdf_and_audit(
             continue
 
         consecutive_fault = 0
-        delta = (snap.life_count - count_before) if (snap.life_count is not None and count_before is not None) else 0
-        if delta > 0 or snap.status != "idle":
-            seen_busy_or_delta = True
 
-        if snap.status == "idle" and seen_busy_or_delta:
-            if delta >= expected_total:
+        if recoverable_flags:
+            # Teto ACUMULADO (impede espertinho de ficar abrindo/fechando tampa infinitamente)
+            accumulated_recovery += max(dt, POLL_INTERVAL_SECONDS)
+            # Estende deadline durante espera de recuperação até o teto do orçamento
+            deadline += min(dt, POLL_INTERVAL_SECONDS)
+            remaining = int(max(0.0, RECOVERY_BUDGET_SECONDS - accumulated_recovery))
+            _emit_progress(_describe_recoverable_flags(recoverable_flags, remaining))
+
+            new_alerts = recoverable_flags - recovery_alert_sent
+            if new_alerts and on_recoverable_alert:
+                recovery_alert_sent |= new_alerts
+                try:
+                    on_recoverable_alert(set(new_alerts))
+                except Exception:
+                    pass
+
+            if accumulated_recovery >= RECOVERY_BUDGET_SECONDS:
                 return PrintAuditResult(
-                    status="SUCCESS",
-                    message=f"Impresso e auditado via {mode_used} (+{delta} pag.).",
+                    status="JAM_OR_ERROR",
+                    message=(
+                        f"Tempo de recuperacao esgotado ({int(RECOVERY_BUDGET_SECONDS)}s): "
+                        f"{', '.join(sorted(recoverable_flags))}. "
+                        "Verifique se restou trabalho retido na fila da impressora."
+                    ),
                     count_before=count_before,
                     count_after=snap.life_count,
-                    actual_delta=delta,
+                    actual_delta=max(0, delta),
                 )
-            if idle_stable_since is None:
-                idle_stable_since = time.monotonic()
-            elif time.monotonic() - idle_stable_since >= 8.0:
-                break
-        else:
             idle_stable_since = None
+            continue
+
+        # Warmup / calibração pós-sleep ou pós-fechamento de tampa (comum em coloridas)
+        if snap.status == "warmup":
+            seen_busy_or_delta = True
+            idle_stable_since = None
+            _emit_progress("Aquecendo / calibrando impressora...")
+            if warmup_extension_used < MAX_WARMUP_EXTENSION_SECONDS:
+                ext = min(max(dt, POLL_INTERVAL_SECONDS), MAX_WARMUP_EXTENSION_SECONDS - warmup_extension_used)
+                warmup_extension_used += ext
+                deadline += ext
+            continue
+
+        if snap.status != "idle":
+            seen_busy_or_delta = True
+            idle_stable_since = None
+            if expected_total > 1:
+                _emit_progress(f"Imprimindo página {min(expected_total, max(1, delta + 1))} de {expected_total}...")
+            else:
+                _emit_progress("Imprimindo sua folha agora...")
+            continue
+
+        # Status == idle e delta < expected_total: aguarda janela de delay do contador SNMP
+        if seen_busy_or_delta:
+            if idle_stable_since is None:
+                idle_stable_since = tick_now
+                _emit_progress("Finalizando e conferindo contador da impressora...")
+            elif tick_now - idle_stable_since >= IDLE_SETTLE_SECONDS:
+                break
+
+    # Releitura final de confirmação após pequeno respiro (captura delay tardio de MIB SNMP)
+    if FINAL_CONFIRM_DELAY_SECONDS > 0:
+        time.sleep(FINAL_CONFIRM_DELAY_SECONDS)
+    confirm_snap = read_printer_snapshot(ip=ip, community=community)
+    if confirm_snap.online and confirm_snap.life_count is not None:
+        last_snap = confirm_snap
 
     final_after = last_snap.life_count
-    final_delta = (final_after - count_before) if (final_after is not None and count_before is not None) else 0
+    final_delta = (
+        (final_after - count_before)
+        if (final_after is not None and count_before is not None)
+        else 0
+    )
     if final_delta >= expected_total:
         return PrintAuditResult(
             status="SUCCESS",
