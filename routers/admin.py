@@ -16,6 +16,7 @@ import database as db
 import screen_designer
 import security
 import ui
+from logger import get_logger
 from pix_gateway import get_pix_gateway, refund_with_retry
 from printer_io import print_pdf_and_audit
 from services import state as st
@@ -36,6 +37,7 @@ from services.watchdog import _refresh_snapshot
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
 
 router = APIRouter()
+logger = get_logger(__name__)
 
 
 class PinLoginReq(BaseModel):
@@ -475,7 +477,10 @@ def admin_retry_refund(
         reason="ADMIN_RETRY",
     )
     if res.success:
+        logger.info("job=%s estorno manual reenviado com sucesso (R$ %.2f)", job_id, refund_amt)
         db.update_job(job_id, status="REFUNDED", message=f"[Reenvio R$ {refund_amt:.2f}] {res.message}")
+    else:
+        logger.error("job=%s falha no reenvio manual de estorno: %s", job_id, res.message)
     return {"ok": res.success, "message": res.message}
 
 

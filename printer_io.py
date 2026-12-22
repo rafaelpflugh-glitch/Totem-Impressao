@@ -8,7 +8,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Set
 
+from config import (
+    FINAL_CONFIRM_DELAY_SECONDS,
+    GS_TIMEOUT_SECONDS,
+    POLL_INTERVAL_SECONDS,
+    RECOVERABLE_PRINTER_TIMEOUT_S,
+    SNMP_POST_IDLE_SETTLE_S,
+    WARMUP_EXTENSION_S,
+)
+from logger import get_logger
 from snmp_monitor import read_printer_snapshot
+
+logger = get_logger(__name__)
 
 # Flags recuperáveis fisicamente pelo cliente/lojista durante o job
 RECOVERABLE_FLAGS: Set[str] = {
@@ -26,11 +37,10 @@ FATAL_BLOCKING_FLAGS: Set[str] = {
     "serviceRequested",
 }
 
-POLL_INTERVAL_SECONDS = 1.5
-RECOVERY_BUDGET_SECONDS = 90.0       # teto ACUMULADO (evita golpe do abre-e-fecha)
-IDLE_SETTLE_SECONDS = 14.0           # janela p/ delay do contador SNMP pós-idle
-FINAL_CONFIRM_DELAY_SECONDS = 2.0    # releitura final antes de declarar COUNTER_MISMATCH
-MAX_WARMUP_EXTENSION_SECONDS = 45.0  # tolerância extra p/ calibração/warmup (ex.: colorida)
+# Aliases mantidos para compatibilidade com patches em testes unitários
+RECOVERY_BUDGET_SECONDS = RECOVERABLE_PRINTER_TIMEOUT_S
+IDLE_SETTLE_SECONDS = SNMP_POST_IDLE_SETTLE_S
+MAX_WARMUP_EXTENSION_SECONDS = WARMUP_EXTENSION_S
 
 
 @dataclass
@@ -98,7 +108,7 @@ def _convert_pdf_to_ps(pdf_path: Path, dst_ps: Path, color_mode: str = "bw") -> 
         str(pdf_path),
     ]
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=75)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=GS_TIMEOUT_SECONDS)
     if proc.returncode != 0 or not dst_ps.exists() or dst_ps.stat().st_size == 0:
         err = (proc.stderr or proc.stdout or "erro desconhecido").strip()
         raise RuntimeError(f"Ghostscript falhou ao gerar PostScript: {err[:220]}")
@@ -248,6 +258,7 @@ def print_pdf_and_audit(
             )
             _send_raw_9100(ip, payload, copies=copies)
     except Exception as exc:
+        logger.error("job=%s falha envio (%s): %s", job_id, mode_used, exc)
         return PrintAuditResult(
             status="SEND_ERROR",
             message=f"Falha ao enviar impressao ({mode_used}): {exc}",
@@ -292,6 +303,7 @@ def print_pdf_and_audit(
                     if (last_snap.life_count is not None and count_before is not None)
                     else 0
                 )
+                logger.warning("job=%s impressora offline após envio -> PENDING_AUDIT (delta=%s)", job_id, max(0, last_d))
                 return PrintAuditResult(
                     status="PENDING_AUDIT",
                     message=(
@@ -336,6 +348,7 @@ def print_pdf_and_audit(
         if fatal_flags:
             consecutive_fault += 1
             if consecutive_fault >= 2:
+                logger.error("job=%s falha física fatal=%s (delta=%s/%s)", job_id, sorted(fatal_flags), max(0, delta), expected_total)
                 return PrintAuditResult(
                     status="JAM_OR_ERROR",
                     message=f"Falha fisica detectada durante a impressao: {', '.join(sorted(fatal_flags))}",

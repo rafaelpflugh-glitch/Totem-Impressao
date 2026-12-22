@@ -4,11 +4,13 @@ from typing import Any, Dict
 
 import alerts
 import database as db
+from logger import get_logger
 from pix_gateway import get_pix_gateway, refund_with_retry
 from printer_io import print_pdf_and_audit
 from services.maintenance import cleanup_job_files
 from services.state import get_tmp_dir, live_state, resolve_runtime
 
+logger = get_logger(__name__)
 print_lock = threading.Lock()
 pix_create_lock = threading.Lock()
 
@@ -52,6 +54,7 @@ def _handle_late_expired_payment(job: Dict[str, Any], e2e_id: str = "") -> None:
             status="REFUNDED" if res.success else "REFUND_ERROR",
             message=f"Pix pago após expiração | {res.message}",
         )
+        logger.warning("job=%s pix expirado -> estorno=%s (%s)", job_id, res.success, res.message)
         alerts.send_alert(
             f"late_refund_{job_id}",
             "⏱️ Pix pago após expiração (estornado)"
@@ -131,6 +134,10 @@ def _execute_print_job(job_id: str) -> None:
                 return
 
             db.update_job(job_id, status="PRINTING", message="Enviando para a impressora...")
+            logger.info(
+                "job=%s iniciando impressão type=%s pages=%s copies=%s duplex=%s color=%s",
+                job_id, job["job_type"], job["selected_pages"], job["copies"], bool(job["duplex"]), job.get("color_mode", "bw"),
+            )
 
             selected_pages = int(job["selected_pages"])
             copies = int(job["copies"])
@@ -177,6 +184,7 @@ def _execute_print_job(job_id: str) -> None:
                 db.update_settings({"last_audited_counter": res.count_after})
 
             if res.status == "SUCCESS":
+                logger.info("job=%s concluído delta=%s (%s -> %s)", job_id, res.actual_delta, res.count_before, res.count_after)
                 db.update_job(
                     job_id,
                     status="COMPLETED",
@@ -186,6 +194,7 @@ def _execute_print_job(job_id: str) -> None:
                     message=res.message,
                 )
             elif res.status == "PENDING_AUDIT":
+                logger.warning("job=%s marcado PENDING_AUDIT: %s", job_id, res.message)
                 db.update_job(
                     job_id,
                     status="PENDING_AUDIT",
@@ -237,6 +246,7 @@ def _execute_print_job(job_id: str) -> None:
                         message=f"{res.message}{partial_note} | {refund.message}",
                     )
                     if not refund.success:
+                        logger.error("job=%s REFUND_ERROR valor=%.2f: %s", job_id, refund_amt, refund.message)
                         alerts.send_alert(
                             f"refund_error_{job_id}",
                             "🚨 REFUND_ERROR (estorno Pix falhou)",

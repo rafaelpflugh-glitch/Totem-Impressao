@@ -12,6 +12,8 @@ import pdf_tools
 import scanner_io
 import security
 import ui
+from config import MAX_UPLOAD_BYTES
+from logger import get_logger
 from pix_gateway import get_pix_gateway
 from services.maintenance import cleanup_job_files
 from services.print_worker import _trigger_print_if_unclaimed, pix_create_lock, print_lock
@@ -32,6 +34,7 @@ from snmp_monitor import PrinterSnapshot
 from ui import CLIENT_MANIFEST_JSON, MANIFEST_JSON, PARTNER_MANIFEST_JSON, SERVICE_WORKER_JS
 
 router = APIRouter()
+logger = get_logger(__name__)
 
 
 class ScanReq(BaseModel):
@@ -142,7 +145,7 @@ async def pwa_share_target(
     if not file:
         return RedirectResponse(url="/?share_err=empty", status_code=303)
     raw = await file.read()
-    if not raw or len(raw) > 40 * 1024 * 1024:
+    if not raw or len(raw) > MAX_UPLOAD_BYTES:
         return RedirectResponse(url="/?share_err=size", status_code=303)
 
     job_id = uuid.uuid4().hex[:12]
@@ -245,8 +248,9 @@ async def upload_file(request: Request, file: UploadFile = File(...)) -> Dict[st
     raw = await file.read()
     if not raw:
         raise HTTPException(400, "Arquivo vazio.")
-    if len(raw) > 40 * 1024 * 1024:
-        raise HTTPException(400, "Arquivo muito grande (máximo 40 MB).")
+    if len(raw) > MAX_UPLOAD_BYTES:
+        mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise HTTPException(400, f"Arquivo muito grande (máximo {mb} MB).")
 
     job_id = uuid.uuid4().hex[:12]
     orig_pdf = get_tmp_dir() / f"{job_id}_orig.pdf"
@@ -316,8 +320,9 @@ async def upload_id(
     b2 = await back.read()
     if not b1 or not b2:
         raise HTTPException(400, "Envie as duas fotos (frente e verso).")
-    if len(b1) > 20 * 1024 * 1024 or len(b2) > 20 * 1024 * 1024:
-        raise HTTPException(400, "Cada foto deve ter no máximo 20 MB.")
+    if len(b1) > MAX_UPLOAD_BYTES or len(b2) > MAX_UPLOAD_BYTES:
+        mb = MAX_UPLOAD_BYTES // (1024 * 1024)
+        raise HTTPException(400, f"Cada foto deve ter no máximo {mb} MB.")
 
     job_id = uuid.uuid4().hex[:12]
     orig_pdf = get_tmp_dir() / f"{job_id}_orig.pdf"
@@ -569,6 +574,7 @@ def create_pix_for_job(job_id: str, request: Request) -> Dict[str, Any]:
             )
         except Exception as exc:
             print_pdf.unlink(missing_ok=True)
+            logger.error("job=%s falha ao gerar cobrança Pix: %s", job_id, exc)
             raise HTTPException(502, str(exc))
 
         db.update_job(

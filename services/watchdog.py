@@ -5,11 +5,14 @@ from typing import Any, Dict, Optional
 
 import alerts
 import database as db
+from config import DAILY_SUMMARY_HOUR, LOW_SUPPLY_THRESHOLD_PCT, PRINTER_OFFLINE_ALERT_S
+from logger import get_logger
 from services.maintenance import _cleanup_expired_files, cleanup_job_files
 from services.print_worker import print_lock
 from services.state import is_maintenance_active, live_state
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
 
+logger = get_logger(__name__)
 _last_keep_awake: float = 0.0
 _printer_offline_since: Optional[float] = None
 
@@ -24,7 +27,7 @@ def _refresh_snapshot() -> PrinterSnapshot:
     return snap
 
 
-def _send_preventive_supply_alerts(snap: PrinterSnapshot, threshold: int = 15) -> None:
+def _send_preventive_supply_alerts(snap: PrinterSnapshot, threshold: int = LOW_SUPPLY_THRESHOLD_PCT) -> None:
     """Dispara alerta preventivo no Telegram (cooldown 24h por suprimento) se < 15%."""
     for name, pct in (snap.supplies or {}).items():
         if pct is None or pct >= threshold:
@@ -66,7 +69,7 @@ def build_daily_summary_text(machine_name: str, report: Dict[str, Any]) -> str:
 def maybe_send_daily_summary(now: Optional[datetime] = None) -> bool:
     """Envia resumo diário automático às 19h (horário local), no máximo 1x por dia."""
     cur = now or datetime.now()
-    if cur.hour < 19:
+    if cur.hour < DAILY_SUMMARY_HOUR:
         return False
     today_key = cur.strftime("%Y-%m-%d")
     s = db.get_settings()
@@ -82,6 +85,7 @@ def maybe_send_daily_summary(now: Optional[datetime] = None) -> bool:
         force=True,
     )
     if sent:
+        logger.info("Resumo diário (%s) enviado ao Telegram.", today_key)
         db.update_settings({"last_daily_summary_date": today_key})
     return sent
 
@@ -128,7 +132,8 @@ def snmp_watchdog_loop() -> None:
                 if not snap.online:
                     if _printer_offline_since is None:
                         _printer_offline_since = time.monotonic()
-                    elif time.monotonic() - _printer_offline_since >= 180.0:
+                    elif time.monotonic() - _printer_offline_since >= PRINTER_OFFLINE_ALERT_S:
+                        logger.warning("Impressora offline há > %ss ip=%s", int(PRINTER_OFFLINE_ALERT_S), s.get("printer_ip"))
                         alerts.send_alert(
                             "printer_offline",
                             "🔴 Impressora offline há mais de 3 min",
@@ -137,7 +142,7 @@ def snmp_watchdog_loop() -> None:
                         )
                 else:
                     _printer_offline_since = None
-                    _send_preventive_supply_alerts(snap, threshold=15)
+                    _send_preventive_supply_alerts(snap, threshold=LOW_SUPPLY_THRESHOLD_PCT)
 
                 maybe_send_daily_summary()
 
@@ -161,6 +166,10 @@ def snmp_watchdog_loop() -> None:
                                 note="Contador subiu fora de job pago e fora do modo manutenção",
                             )
                             db.update_settings({"last_audited_counter": snap.life_count})
+                            logger.warning(
+                                "Desvio de contador detectado: +%d pág. (%s -> %s)",
+                                delta_dev, prev_c, snap.life_count,
+                            )
                             alerts.send_alert(
                                 "counter_deviation",
                                 f"⚠️ Desvio de contador (+{delta_dev} pág.)",

@@ -2,7 +2,6 @@ import hmac
 import io
 import socket
 import sys
-import tempfile
 import threading
 from functools import lru_cache
 from pathlib import Path
@@ -15,12 +14,14 @@ from PIL import Image, ImageDraw, ImageFont
 import alerts
 import database as db
 import security
+from config import BASE_DIR, LOW_SUPPLY_THRESHOLD_PCT, PORT, TEMP_DIR
+from logger import get_logger
 from snmp_monitor import PrinterSnapshot
 from tunnel_manager import QuickTunnelManager
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-PORT = 8080
-TMP_DIR = Path(tempfile.gettempdir()) / "totem_print_jobs"
+logger = get_logger(__name__)
+
+TMP_DIR = TEMP_DIR
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 scan_lock = threading.Lock()
@@ -105,7 +106,7 @@ def is_maintenance_active(settings: Dict[str, str]) -> bool:
     )
 
 
-def _build_low_supply_alerts(snap: PrinterSnapshot, threshold: int = 15) -> List[str]:
+def _build_low_supply_alerts(snap: PrinterSnapshot, threshold: int = LOW_SUPPLY_THRESHOLD_PCT) -> List[str]:
     alerts_list: List[str] = []
     for name, pct in (snap.supplies or {}).items():
         if pct is not None and pct < threshold:
@@ -120,6 +121,7 @@ def require_admin(x_admin_pin: Optional[str], request: Optional[Request] = None)
     if not x_admin_pin or not hmac.compare_digest(x_admin_pin, expected):
         locked = security.pin_guard.record_failure("admin", ip)
         if locked:
+            logger.warning("Bloqueio anti-força-bruta (/admin) ip=%s", ip)
             alerts.send_alert(
                 f"pin_bruteforce_admin_{ip}",
                 "🚨 Bloqueio anti-força-bruta (/admin)",
@@ -145,6 +147,7 @@ def require_partner(x_partner_pin: Optional[str], request: Optional[Request] = N
     if not ok:
         locked = security.pin_guard.record_failure("partner", ip)
         if locked:
+            logger.warning("Bloqueio anti-força-bruta (/parceiro) ip=%s", ip)
             alerts.send_alert(
                 f"pin_bruteforce_partner_{ip}",
                 "🚨 Bloqueio anti-força-bruta (/parceiro)",

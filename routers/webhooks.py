@@ -3,11 +3,13 @@ from typing import Any, Dict
 from fastapi import APIRouter, HTTPException, Request
 
 import database as db
+from logger import get_logger
 from pix_gateway import get_pix_gateway
 from services.print_worker import _trigger_print_if_unclaimed
 from services.state import resolve_runtime
 
 router = APIRouter()
+logger = get_logger(__name__)
 
 
 @router.post("/api/jobs/{job_id}/pay-mock")
@@ -19,6 +21,7 @@ def pay_mock(job_id: str) -> Dict[str, Any]:
     if not job:
         raise HTTPException(404, "Pedido não encontrado.")
     _trigger_print_if_unclaimed(job_id, "Pagamento Pix simulado confirmado.")
+    logger.info("job=%s pagamento MOCK confirmado", job_id)
     return db.get_job(job_id)  # type: ignore
 
 
@@ -41,11 +44,12 @@ async def mercadopago_webhook(request: Request) -> Dict[str, str]:
                     gw = resolve_runtime("get_pix_gateway", get_pix_gateway)(s)
                     st = gw.check_status(txid)
                     if st.state == "approved":
+                        logger.info("job=%s webhook MP aprovado txid=%s", job["id"], txid)
                         _trigger_print_if_unclaimed(
                             job["id"], "Pix aprovado (Webhook MP).", e2e_id=st.e2e_id
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.error("job=%s erro no webhook MP: %s", job["id"], exc)
     return {"status": "ok"}
 
 

@@ -5,6 +5,13 @@ from typing import List, Optional, Tuple
 from PIL import Image, ImageEnhance, ImageOps
 from pypdf import PdfReader, PdfWriter
 
+from config import (
+    LOW_RES_THRESHOLD_PX,
+    MAX_IMAGE_PIXELS,
+    MAX_PDF_PAGE_DIM_PT,
+    MAX_PDF_PAGES,
+)
+
 try:
     import pillow_heif
     pillow_heif.register_heif_opener()
@@ -16,13 +23,10 @@ A4_DPI = 300.0
 A4_W = 2480
 A4_H = 3508
 MARGIN = 120
-MAX_PDF_PAGES = 50
-MAX_PDF_PAGE_DIM_PT = 5000.0  # ~1,76m: bloqueia PDFs-bomba gigantes
-LOW_RES_THRESHOLD_PX = 900
 OFFICE_EXTENSIONS = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
 
-# Bloqueia imagens-bomba (> 45 MP) permitindo fotos normais de celular até 45 MP
-Image.MAX_IMAGE_PIXELS = 45_000_000
+# Bloqueia imagens-bomba permitindo fotos normais de celular até MAX_IMAGE_PIXELS
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
 def validate_upload_filename(filename: str) -> None:

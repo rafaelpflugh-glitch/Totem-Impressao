@@ -9,6 +9,10 @@ import requests
 from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter
 
+from logger import get_logger
+
+logger = get_logger(__name__)
+
 # A4 em 1/300 de polegada (padrão eSCL: 210mm x 297mm)
 A4_ESCL_W = 2480
 A4_ESCL_H = 3508
@@ -95,6 +99,7 @@ def check_escl_adf_status(ip: str, timeout: float = 8.0) -> Tuple[str, str]:
         )
 
     if adf_state in ADF_ALERT_MESSAGES:
+        logger.warning("eSCL ADF alerta físico ip=%s state=%s", ip, adf_state)
         raise ScanError(
             ADF_ALERT_MESSAGES[adf_state],
             status_code=409,

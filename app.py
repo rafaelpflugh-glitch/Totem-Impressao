@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 import database as db
+from logger import get_logger
 from pix_gateway import get_pix_gateway, refund_with_retry
 from routers import admin as admin_router
 from routers import public as public_router
@@ -85,9 +86,13 @@ from services.watchdog import (
 from tunnel_manager import QuickTunnelManager
 
 
+logger = get_logger("app")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     run_startup_recovery()
+    logger.info("Totem Print iniciado (lifespan startup OK).")
     threading.Thread(target=snmp_watchdog_loop, daemon=True).start()
 
     if not db.get_setting("public_base_url", "").strip():
@@ -115,8 +120,8 @@ app.include_router(webhooks_router.router)
 
 if __name__ == "__main__":
     url = f"http://127.0.0.1:{PORT}/admin"
-    print("Totem Print MVP iniciando...")
-    print(f"Painel Técnico  : {url}  (PIN inicial: 1234)")
-    print(f"Portal da Loja  : http://127.0.0.1:{PORT}/parceiro  (PIN inicial: 0000)")
+    logger.info("Totem Print MVP iniciando...")
+    logger.info("Painel Técnico  : %s  (PIN inicial: 1234)", url)
+    logger.info("Portal da Loja  : http://127.0.0.1:%s/parceiro  (PIN inicial: 0000)", PORT)
     threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")

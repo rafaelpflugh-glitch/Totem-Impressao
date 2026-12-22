@@ -1,15 +1,21 @@
 import time
 
 import database as db
+from config import CLEANUP_MIN_MINUTES
+from logger import get_logger
 from services.state import get_tmp_dir
 
+logger = get_logger(__name__)
 _last_cleanup: float = 0.0
 
 
 def run_startup_recovery() -> int:
     """Inicializa banco e marca jobs presos em PAID/PRINTING após queda como PENDING_AUDIT."""
     db.init_db()
-    return db.recover_stuck_jobs()
+    recovered = db.recover_stuck_jobs()
+    if recovered:
+        logger.warning("Startup recovery marcou %d job(s) preso(s) como PENDING_AUDIT.", recovered)
+    return recovered
 
 
 def cleanup_job_files(job_id: str) -> None:
@@ -33,7 +39,7 @@ def _cleanup_expired_files() -> None:
         exp_mins = int(db.get_setting("pix_expire_minutes", "10") or 10)
     except ValueError:
         exp_mins = 10
-    ttl_seconds = max(900, (exp_mins + 5) * 60)
+    ttl_seconds = max(CLEANUP_MIN_MINUTES * 60, (exp_mins + 5) * 60)
     tmp_dir = get_tmp_dir()
     for f in tmp_dir.glob("*.pdf"):
         try:

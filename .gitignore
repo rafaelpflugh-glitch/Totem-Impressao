@@ -23,3 +23,5 @@ certs/
 tela_mx611.jpg
 tela_mx611.png
 *.log
+logs/
+backups/
