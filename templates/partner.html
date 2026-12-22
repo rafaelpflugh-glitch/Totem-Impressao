@@ -44,11 +44,17 @@
       </div>
     </div>
 
-    <div class="nav" id="periodBar">
-      <button class="nav-btn" data-p="today" onclick="setPeriod('today')">Hoje</button>
-      <button class="nav-btn active" data-p="month" onclick="setPeriod('month')">Este Mês</button>
-      <button class="nav-btn" data-p="prev_month" onclick="setPeriod('prev_month')">Mês Passado</button>
-      <button class="nav-btn" data-p="all" onclick="setPeriod('all')">Tudo</button>
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+      <div class="nav" id="periodBar">
+        <button class="nav-btn" data-p="today" onclick="setPeriod('today')">Hoje</button>
+        <button class="nav-btn active" data-p="month" onclick="setPeriod('month')">Este Mês</button>
+        <button class="nav-btn" data-p="prev_month" onclick="setPeriod('prev_month')">Mês Passado</button>
+        <button class="nav-btn" data-p="all" onclick="setPeriod('all')">Tudo</button>
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <input id="partnerMonth" type="month" aria-label="Mês do extrato" style="padding:8px 10px; font-size:0.84rem;" />
+        <button id="btnPartnerCsv" class="btn" onclick="exportPartnerCSV()">Baixar Extrato (CSV)</button>
+      </div>
     </div>
 
     <div class="grid-kpi">

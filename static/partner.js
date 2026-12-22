@@ -38,9 +38,50 @@ function setPeriod(p) {
   refreshPartner();
 }
 
+function initPartnerMonth() {
+  const el = document.getElementById("partnerMonth");
+  if (el && !el.value) {
+    const now = new Date();
+    const ym = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    el.value = ym;
+  }
+}
+
+async function exportPartnerCSV() {
+  initPartnerMonth();
+  const ym = (document.getElementById("partnerMonth")?.value || "").trim();
+  const btn = document.getElementById("btnPartnerCsv");
+  if (btn) { btn.disabled = true; btn.textContent = "Gerando CSV..."; }
+  try {
+    const res = await fetch(`/api/partner/export-csv?month=${encodeURIComponent(ym)}`, {
+      headers: { "X-Partner-Pin": partnerPin },
+    });
+    if (res.status === 401) { logout(); return; }
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      alert(d.detail || "Não foi possível gerar o extrato.");
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `extrato_parceiro_${ym || "mes"}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    alert("Erro de rede ao baixar extrato.");
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Baixar Extrato (CSV)"; }
+  }
+}
+
 async function showApp() {
   document.getElementById("loginBox").classList.add("hidden");
   document.getElementById("appBox").classList.remove("hidden");
+  initPartnerMonth();
   await refreshPartner();
   if (timer) clearInterval(timer);
   timer = setInterval(refreshPartner, 6000);

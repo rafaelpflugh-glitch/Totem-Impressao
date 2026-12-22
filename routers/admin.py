@@ -1,14 +1,16 @@
 import csv
 import io
+import re
 import uuid
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+import qrcode
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel
 
 import alerts
@@ -142,6 +144,141 @@ def generate_test_page_pdf(
     )
 
     img.save(str(dst_path), "PDF", resolution=150.0)
+
+
+def _load_bold_font(size: int) -> Any:
+    for name in ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            pass
+    return _load_font(size)
+
+
+def _draw_centered(draw: ImageDraw.ImageDraw, y: int, text: str, font: Any, fill: Any, width: int) -> int:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    th = bbox[3] - bbox[1]
+    draw.text(((width - tw) // 2, y), text, fill=fill, font=font)
+    return th
+
+
+def generate_qr_poster_pdf(settings: Dict[str, str], client_url: str) -> bytes:
+    """Gera placa A4 vertical em 300 DPI (PDF) pronta para impressão em laser ou gráfica."""
+    w, h = 2480, 3508
+    img = Image.new("RGB", (w, h), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+
+    ink = (15, 23, 42)         # #0F172A
+    muted = (71, 85, 105)      # #475569
+    green = (5, 150, 105)      # #059669 Verde Pix alto contraste
+    border_light = (203, 213, 225)
+
+    # Faixa superior e moldura limpa
+    draw.rectangle([0, 0, w, 44], fill=green)
+    draw.rounded_rectangle([90, 96, w - 90, h - 90], radius=36, outline=border_light, width=5)
+
+    f_brand = _load_bold_font(124)
+    f_sub = _load_font(44)
+    f_hero = _load_bold_font(92)
+    f_step_num = _load_bold_font(54)
+    f_step_txt = _load_bold_font(52)
+    f_foot_title = _load_bold_font(44)
+    f_foot = _load_font(38)
+
+    # Cabeçalho PrintFácil
+    y = 175
+    th = _draw_centered(draw, y, "PrintFácil", f_brand, ink, w)
+    y += th + 24
+    th = _draw_centered(draw, y, "por CPA Soluções Digitais", f_sub, muted, w)
+    y += th + 60
+
+    draw.line([(260, y), (w - 260, y)], fill=border_light, width=4)
+    y += 72
+
+    # Título de destaque
+    th = _draw_centered(draw, y, "IMPRIMA DIRETO DO CELULAR", f_hero, ink, w)
+    y += th + 85
+
+    # QR Code grande e centralizado
+    qr_size = 1140
+    card_pad = 64
+    card_w = qr_size + 2 * card_pad
+    card_x0 = (w - card_w) // 2
+    card_y0 = y
+    draw.rounded_rectangle(
+        [card_x0, card_y0, card_x0 + card_w, card_y0 + card_w],
+        radius=44,
+        fill=(255, 255, 255),
+        outline=green,
+        width=12,
+    )
+
+    qr = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_H,
+        border=2,
+        box_size=12,
+    )
+    qr.add_data(client_url)
+    qr.make(fit=True)
+    qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+    qr_img = qr_img.resize((qr_size, qr_size), Image.Resampling.NEAREST)
+    img.paste(qr_img, (card_x0 + card_pad, card_y0 + card_pad))
+
+    y = card_y0 + card_w + 110
+
+    # 3 passos curtos abaixo do QR Code
+    steps = [
+        ("1", "1. Aponte a câmera para o QR Code"),
+        ("2", "2. Envie seu PDF, foto ou RG/CNH"),
+        ("3", "3. Pague no Pix e retire sua folha"),
+    ]
+    step_x = 320
+    circle_r = 44
+    for num, label in steps:
+        cy = y + circle_r
+        draw.ellipse(
+            [step_x, y, step_x + circle_r * 2, y + circle_r * 2],
+            fill=green,
+        )
+        nb = draw.textbbox((0, 0), num, font=f_step_num)
+        nw, nh = nb[2] - nb[0], nb[3] - nb[1]
+        draw.text(
+            (step_x + circle_r - nw // 2, cy - nh // 2 - 6),
+            num,
+            fill=(255, 255, 255),
+            font=f_step_num,
+        )
+        draw.text((step_x + circle_r * 2 + 42, y + 14), label, fill=ink, font=f_step_txt)
+        y += 145
+
+    # Rodapé discreto com ponto e tarifas atuais
+    foot_y = h - 380
+    draw.line([(200, foot_y), (w - 200, foot_y)], fill=border_light, width=4)
+    foot_y += 45
+
+    machine_name = (settings.get("machine_name") or "PrintFácil").strip()
+    th = _draw_centered(draw, foot_y, machine_name, f_foot_title, ink, w)
+    foot_y += th + 28
+
+    p1 = float(settings.get("price_first_page", "1.50") or 1.50)
+    p2 = float(settings.get("price_extra_page", "0.75") or 0.75)
+    ps = float(settings.get("price_scan_page", "0.50") or 0.50)
+    tarifa_txt = (
+        f"P&B: R$ {p1:.2f} (1ª pág.) / R$ {p2:.2f} (extra) • Frente e Verso disponível • Digitalizar: R$ {ps:.2f}"
+    ).replace(".", ",")
+    if settings.get("printer_supports_color") == "1":
+        pc1 = float(settings.get("price_color_first_page", "3.50") or 3.50)
+        tarifa_txt = (
+            f"P&B: R$ {p1:.2f} (+R$ {p2:.2f}) • Cor: R$ {pc1:.2f} • Frente e Verso • Digitalizar: R$ {ps:.2f}"
+        ).replace(".", ",")
+    th = _draw_centered(draw, foot_y, tarifa_txt, f_foot, muted, w)
+    foot_y += th + 26
+    _draw_centered(draw, foot_y, client_url[:68], _load_font(32), muted, w)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PDF", resolution=300.0)
+    return buf.getvalue()
 
 
 def _partner_friendly_status(
@@ -442,6 +579,26 @@ def admin_export_csv(
     )
 
 
+@router.get("/api/admin/qr-poster")
+def admin_qr_poster(
+    request: Request,
+    x_admin_pin: Optional[str] = Header(default=None),
+) -> Response:
+    """Gera Placa QR Code A4 vertical em 300 DPI (PDF) pronta para impressão."""
+    require_admin(x_admin_pin, request=request)
+    s = db.get_settings()
+    base = get_effective_base_url(s)
+    client_url = f"{base}/p/{s['machine_id']}"
+    pdf_bytes = generate_qr_poster_pdf(s, client_url)
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", s.get("machine_id", "totem"))[:32] or "totem"
+    logger.info("Placa QR A4 gerada para %s (%s)", safe_id, client_url)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="placa_qr_{safe_id}.pdf"'},
+    )
+
+
 @router.post("/api/admin/jobs/{job_id}/retry-refund")
 def admin_retry_refund(
     job_id: str,
@@ -621,6 +778,101 @@ def partner_dashboard(
         "qr_svg": build_qr_svg(client_url, px=160),
         "recent_jobs": clean_jobs[:25],
     }
+
+
+@router.get("/api/partner/export-csv")
+def partner_export_csv(
+    request: Request,
+    month: str = Query(default=""),
+    x_partner_pin: Optional[str] = Header(default=None),
+) -> Response:
+    """Exporta extrato mensal CSV (UTF-8 com BOM, separador ';') dos pedidos concluídos/estornados."""
+    require_partner(x_partner_pin, request=request)
+    ym = (month or "").strip() or datetime.now().strftime("%Y-%m")
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", ym):
+        raise HTTPException(400, "Mês inválido. Use o formato YYYY-MM (ex.: 2026-12).")
+
+    s = db.get_settings()
+    share_pct = float(s.get("revenue_share_pct", "20.0") or 20.0)
+    rows = db.get_jobs_for_month(ym)
+
+    type_labels = {
+        "PDF": "Impressão PDF",
+        "IMAGE": "Impressão Foto",
+        "ID_CARD": "RG / CNH (2 lados)",
+        "XEROX": "Cópia",
+        "SCAN_PDF": "Digitalização PDF",
+    }
+    status_labels = {
+        "COMPLETED": "Concluído",
+        "REFUNDED": "Estornado",
+    }
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, delimiter=";")
+    writer.writerow(
+        [
+            "Data/Hora",
+            "Codigo_Pedido",
+            "Tipo",
+            "Paginas",
+            "Valor_Bruto_BRL",
+            "Repasse_Loja_BRL",
+            "Status",
+        ]
+    )
+
+    total_pages = 0
+    total_gross = 0.0
+    total_share = 0.0
+    completed_cnt = 0
+    refunded_cnt = 0
+
+    for r in rows:
+        amt = float(r.get("amount") or 0.0)
+        pages = int(r.get("total_billable_pages") or 0)
+        is_completed = r.get("status") == "COMPLETED"
+        row_share = round(amt * (share_pct / 100.0), 2) if is_completed else 0.0
+        if is_completed:
+            completed_cnt += 1
+            total_pages += pages
+            total_gross += amt
+            total_share += row_share
+        else:
+            refunded_cnt += 1
+
+        short_code = "#" + str(r.get("id") or "")[:4].upper()
+        writer.writerow(
+            [
+                r.get("created_at", ""),
+                short_code,
+                type_labels.get(r.get("job_type", ""), r.get("job_type", "")),
+                pages,
+                f"{amt:.2f}".replace(".", ","),
+                f"{row_share:.2f}".replace(".", ","),
+                status_labels.get(r.get("status", ""), r.get("status", "")),
+            ]
+        )
+
+    writer.writerow(
+        [
+            "TOTAIS",
+            f"{completed_cnt} concluido(s) / {refunded_cnt} estornado(s)",
+            f"Mes {ym}",
+            total_pages,
+            f"{total_gross:.2f}".replace(".", ","),
+            f"{total_share:.2f}".replace(".", ","),
+            f"Repasse {share_pct:.1f}%",
+        ]
+    )
+
+    csv_bytes = buf.getvalue().encode("utf-8-sig")
+    fname = f"extrato_parceiro_{ym}.csv"
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
 
 
 # --- Rotas Editor do Visor (/visor e /api/visor/*) ---

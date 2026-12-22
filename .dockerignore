@@ -1,0 +1,48 @@
+# Controle de versao
+.git/
+.gitignore
+
+# Ambientes virtuais e caches Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Dados persistentes, logs e backups (montados via volume em producao)
+data/
+logs/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# Testes automatizados
+tests/
+
+# Segredos e certificados locais
+.env
+certs/
+*.crt
+*.key
+*.pem
+
+# Arquivos temporarios e artefatos locais
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+*.ucf
+*.pdf
+tela_mx611.jpg
+tela_mx611.png
+.DS_Store
+Thumbs.db
+
+# Arquivos do proprio empacotamento Docker
+Dockerfile
+docker-compose.yml
+.dockerignore

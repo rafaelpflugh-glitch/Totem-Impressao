@@ -247,6 +247,32 @@ async function printTestPage() {
   }
 }
 
+async function downloadQrPoster() {
+  const btn = document.getElementById("btnQrPoster");
+  if (btn) { btn.disabled = true; btn.textContent = "Gerando PDF A4..."; }
+  try {
+    const res = await apiAdmin("/api/admin/qr-poster");
+    if (!res.ok) {
+      const d = await res.json().catch(() => ({}));
+      throw new Error(d.detail || "Erro ao gerar placa QR");
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "placa_qr_printfacil_a4.pdf";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("Placa QR (PDF A4) baixada!");
+  } catch (e) {
+    showToast("Erro: " + e.message, true);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Baixar Placa QR (PDF A4)"; }
+  }
+}
+
 async function copyWhatsAppReport() {
   if (!lastDash) return;
   const r = lastDash.report;

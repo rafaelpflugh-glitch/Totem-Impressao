@@ -715,5 +715,88 @@ class TestAuditFixes(unittest.TestCase):
             self.assertFalse((tmp_dir / f"{job_id}_print.pdf").exists())
 
 
+class TestQrPosterAndPartnerCsv(unittest.TestCase):
+    def setUp(self):
+        security.pin_guard.reset()
+
+    def test_admin_qr_poster_auth_and_pdf_output(self):
+        with patch.object(db, "get_setting", return_value="1234"):
+            with self.assertRaises(HTTPException) as ctx:
+                totem_app.admin_qr_poster(_fake_request("10.0.1.1"), x_admin_pin="9999")
+        self.assertEqual(ctx.exception.status_code, 401)
+
+        fake_settings = {
+            "machine_id": "loja_centro",
+            "machine_name": "Tabacaria Centro",
+            "public_base_url": "https://printfacil.exemplo.com",
+            "price_first_page": "2.00",
+            "price_extra_page": "0.75",
+            "price_color_first_page": "3.50",
+            "price_color_extra_page": "2.00",
+            "price_scan_page": "1.00",
+            "printer_supports_color": "0",
+            "admin_pin": "1234",
+        }
+        with patch.object(db, "get_setting", return_value="1234"), \
+             patch.object(db, "get_settings", return_value=fake_settings):
+            resp = totem_app.admin_qr_poster(_fake_request("10.0.1.2"), x_admin_pin="1234")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.media_type, "application/pdf")
+        self.assertTrue(resp.body.startswith(b"%PDF-"))
+        self.assertIn("placa_qr_loja_centro.pdf", resp.headers.get("Content-Disposition", ""))
+
+    def test_partner_export_csv_auth_and_totals(self):
+        with patch.object(db, "get_setting", side_effect=lambda k, d="": "0000" if k == "partner_pin" else "1234"):
+            with self.assertRaises(HTTPException) as ctx:
+                totem_app.partner_export_csv(_fake_request("10.0.2.1"), month="2026-12", x_partner_pin="7777")
+        self.assertEqual(ctx.exception.status_code, 401)
+
+        with patch.object(db, "get_setting", side_effect=lambda k, d="": "0000" if k == "partner_pin" else "1234"):
+            with self.assertRaises(HTTPException) as ctx_bad:
+                totem_app.partner_export_csv(_fake_request("10.0.2.2"), month="2026-13", x_partner_pin="0000")
+        self.assertEqual(ctx_bad.exception.status_code, 400)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_db = Path(td) / "partner_csv.db"
+            with patch.object(db, "DB_PATH", tmp_db):
+                db.init_db()
+                db.update_settings({"partner_pin": "0000", "admin_pin": "1234", "revenue_share_pct": "25.0"})
+                db.create_job({
+                    "id": "a4f200000001", "machine_id": "m1", "filename": "doc.pdf",
+                    "job_type": "PDF", "orig_pages": 2, "page_range": "",
+                    "selected_pages": 2, "copies": 1, "duplex": False, "color_mode": "bw",
+                    "total_billable_pages": 2, "amount": 10.00, "status": "COMPLETED",
+                })
+                db.create_job({
+                    "id": "b8c100000002", "machine_id": "m1", "filename": "foto.jpg",
+                    "job_type": "IMAGE", "orig_pages": 1, "page_range": "",
+                    "selected_pages": 1, "copies": 1, "duplex": False, "color_mode": "bw",
+                    "total_billable_pages": 1, "amount": 4.00, "status": "REFUNDED",
+                })
+                db.create_job({
+                    "id": "c9d000000003", "machine_id": "m1", "filename": "rascunho.pdf",
+                    "job_type": "PDF", "orig_pages": 1, "page_range": "",
+                    "selected_pages": 1, "copies": 1, "duplex": False, "color_mode": "bw",
+                    "total_billable_pages": 1, "amount": 2.00, "status": "DRAFT",
+                })
+                with db.get_conn() as conn:
+                    conn.execute("UPDATE jobs SET created_at = '2026-12-10 14:30:00'")
+
+                resp = totem_app.partner_export_csv(
+                    _fake_request("10.0.2.3"),
+                    month="2026-12",
+                    x_partner_pin="0000",
+                )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/csv", resp.media_type)
+        self.assertTrue(resp.body.startswith(b"\xef\xbb\xbf"))
+        text = resp.body.decode("utf-8-sig")
+        self.assertIn("Data/Hora;Codigo_Pedido;Tipo;Paginas;Valor_Bruto_BRL;Repasse_Loja_BRL;Status", text)
+        self.assertIn("#A4F2", text)
+        self.assertIn("#B8C1", text)
+        self.assertNotIn("#C9D0", text)
+        self.assertIn("TOTAIS;1 concluido(s) / 1 estornado(s);Mes 2026-12;2;10,00;2,50;Repasse 25.0%", text)
+
+
 if __name__ == "__main__":
     unittest.main()

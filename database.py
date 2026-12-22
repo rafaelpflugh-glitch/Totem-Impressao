@@ -448,6 +448,31 @@ def get_jobs_for_export(period: str = "month") -> List[Dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def get_jobs_for_month(month: str) -> List[Dict[str, Any]]:
+    """Retorna pedidos concluídos/estornados de um mês específico (YYYY-MM) em ordem cronológica."""
+    year_s, mon_s = month.split("-")
+    year, mon = int(year_s), int(mon_s)
+    start_dt = datetime(year, mon, 1, 0, 0, 0)
+    if mon == 12:
+        next_month = datetime(year + 1, 1, 1, 0, 0, 0)
+    else:
+        next_month = datetime(year, mon + 1, 1, 0, 0, 0)
+    end_dt = next_month - timedelta(seconds=1)
+    start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+    end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE created_at BETWEEN ? AND ?
+              AND status IN ('COMPLETED', 'REFUNDED')
+            ORDER BY created_at ASC
+            """,
+            (start_str, end_str),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def get_financial_report(period: str = "month") -> Dict[str, Any]:
     s = get_settings()
     share_pct = float(s.get("revenue_share_pct", "20.0") or 20.0)

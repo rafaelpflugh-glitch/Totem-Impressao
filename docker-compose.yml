@@ -1,0 +1,31 @@
+services:
+  printfacil:
+    build: .
+    container_name: printfacil
+    restart: unless-stopped
+    environment:
+      - TZ=America/Sao_Paulo
+    # -------------------------------------------------------------------------
+    # Rede / VPN WireGuard (MikroTik -> impressoras Lexmark em sub-redes remotas)
+    # -------------------------------------------------------------------------
+    # Opcao A (recomendada em Linux com WireGuard no host):
+    #   Descomente `network_mode: host` e comente o bloco `ports:` abaixo.
+    #   Assim o container usa diretamente a pilha de rede e a interface `wg0`
+    #   do host Linux, alcancando as impressoras remotas (portas 9100/TCP e
+    #   161/UDP SNMP) sem precisar configurar NAT/masquerade extra para a
+    #   sub-rede bridge do Docker.
+    #
+    # network_mode: host
+    #
+    # Opcao B (rede bridge padrao + roteamento no host Linux):
+    #   Mantenha `ports:` abaixo e garanta no host Linux que o encaminhamento
+    #   IP esteja ativo (`sysctl net.ipv4.ip_forward=1`) e que o trafego da
+    #   sub-rede Docker saindo pela interface `wg0` faca MASQUERADE (ou que o
+    #   MikroTik possua rota de retorno para a sub-rede bridge do Docker).
+    ports:
+      - "8080:8080"
+    volumes:
+      # Banco SQLite (totem.db), logs operacionais e backups persistentes
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./backups:/app/backups

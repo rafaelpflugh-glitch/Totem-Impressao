@@ -23,11 +23,14 @@ from routers.admin import (
     admin_maintenance,
     admin_print_test_page,
     admin_probe_printer,
+    admin_qr_poster,
     admin_retry_refund,
     admin_save_settings,
     admin_test_telegram,
+    generate_qr_poster_pdf,
     generate_test_page_pdf,
     partner_dashboard,
+    partner_export_csv,
     partner_login,
 )
 from routers.public import (
