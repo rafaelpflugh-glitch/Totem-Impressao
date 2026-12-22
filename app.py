@@ -18,6 +18,7 @@ import qrcode
 import uvicorn
 from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel
 
@@ -30,6 +31,7 @@ from pix_gateway import get_pix_gateway, refund_with_retry
 from printer_io import print_pdf_and_audit
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
 from tunnel_manager import QuickTunnelManager
+import ui
 from ui import (
     ADMIN_HTML,
     CLIENT_HTML,
@@ -40,11 +42,14 @@ from ui import (
     SERVICE_WORKER_JS,
 )
 
+BASE_DIR = Path(__file__).parent
 PORT = 8080
 TMP_DIR = Path(tempfile.gettempdir()) / "totem_print_jobs"
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Totem Print MVP - Técnico & Parceiro")
+if (BASE_DIR / "static").is_dir():
+    app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 print_lock = threading.Lock()
 scan_lock = threading.Lock()
 pix_create_lock = threading.Lock()
@@ -649,17 +654,17 @@ def on_shutdown() -> None:
 @app.get("/", response_class=HTMLResponse)
 @app.get("/p/{machine_id}", response_class=HTMLResponse)
 def client_page(machine_id: str = "") -> str:
-    return CLIENT_HTML
+    return ui.render_client_html()
 
 
 @app.get("/admin", response_class=HTMLResponse)
 def admin_page() -> str:
-    return ADMIN_HTML
+    return ui.render_admin_html()
 
 
 @app.get("/parceiro", response_class=HTMLResponse)
 def partner_page() -> str:
-    return PARTNER_HTML
+    return ui.render_partner_html()
 
 
 @app.get("/manifest.json")

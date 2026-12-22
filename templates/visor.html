@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Editor do Visor da Impressora</title>
+  <link rel="stylesheet" href="/static/styles.css?v=__ASSET_V__" />
+</head>
+<body class="page-visor">
+  <div id="loginBox" class="wrap" style="max-width:340px; margin-top:70px;">
+    <div class="card">
+      <h1 style="margin-bottom:8px;">Editor do Visor</h1>
+      <div class="field" style="margin-bottom:12px;">
+        <label>PIN Técnico (/admin)</label>
+        <input id="pinIn" type="password" inputmode="numeric" onkeydown="if(event.key==='Enter') login()" />
+      </div>
+      <button class="btn" style="width:100%;" onclick="login()">Entrar</button>
+      <div id="loginErr" style="color:#f87171; font-size:0.82rem; margin-top:8px;"></div>
+    </div>
+  </div>
+
+  <div id="appBox" class="wrap hidden">
+    <div class="top">
+      <div>
+        <h1>Editor do Visor da Impressora</h1>
+        <div style="font-size:0.78rem; color:var(--muted);">Ao salvar/baixar, atualiza também tela_mx611.jpg e tela_mx611.png na pasta do projeto</div>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button class="btn acc" onclick="saveAndPreview()">Salvar e Atualizar Preview</button>
+        <a class="btn sec" href="/admin">Voltar ao /admin</a>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Controle &amp; Tamanho</h2>
+        <label class="switch-row">
+          <div>
+            <strong>Habilitar Modo QR Code no Visor</strong>
+            <div style="font-size:0.75rem; color:var(--muted);">Desmarque para gerar tela de uso interno</div>
+          </div>
+          <input id="fEnabled" type="checkbox" style="width:20px; height:20px;" onchange="saveAndPreview()" />
+        </label>
+
+        <div class="row">
+          <button class="btn sec" onclick="applyPreset(800, 360, 0, 0, 270)">MX611 Miolo (800×360)</button>
+          <button class="btn sec" onclick="applyPreset(800, 390, 0, 0, 290)">MX611 Largo (800×390)</button>
+          <button class="btn sec" onclick="applyPreset(480, 272, 0, 0, 190)">MX621 (480×272)</button>
+        </div>
+
+        <div class="row">
+          <div class="field"><label>Largura (px)</label><input id="fW" type="number" oninput="debounceSave()" /></div>
+          <div class="field"><label>Altura (px)</label><input id="fH" type="number" oninput="debounceSave()" /></div>
+          <div class="field"><label>Tamanho QR (px)</label><input id="fQr" type="number" oninput="debounceSave()" /></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>Margem Topo</label><input id="fTop" type="number" oninput="debounceSave()" /></div>
+          <div class="field"><label>Margem Base</label><input id="fBot" type="number" oninput="debounceSave()" /></div>
+        </div>
+
+        <h2 style="margin-top:14px;">Textos da Tela</h2>
+        <div class="row">
+          <div class="field"><label>Selo verde</label><input id="fBadge" type="text" oninput="debounceSave()" /></div>
+          <div class="field"><label>Rodapé</label><input id="fFooter" type="text" oninput="debounceSave()" /></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>Linha 1</label><input id="fL1" type="text" oninput="debounceSave()" /></div>
+          <div class="field"><label>Linha 2 (verde)</label><input id="fL2" type="text" oninput="debounceSave()" /></div>
+          <div class="field"><label>Linha 3</label><input id="fL3" type="text" oninput="debounceSave()" /></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>Item 1</label><input id="fB1" type="text" oninput="debounceSave()" /></div>
+          <div class="field"><label>Item 2</label><input id="fB2" type="text" oninput="debounceSave()" /></div>
+        </div>
+        <div class="row">
+          <div class="field"><label>Item 3</label><input id="fB3" type="text" oninput="debounceSave()" /></div>
+          <div class="field"><label>Legenda abaixo do QR</label><input id="fHint" type="text" oninput="debounceSave()" /></div>
+        </div>
+
+        <h2 style="margin-top:14px;">Barra de Status da Impressora (PJL)</h2>
+        <div class="row">
+          <div class="field" style="flex:2;"><label>Texto na barra superior da MX611</label><input id="fPjl" type="text" maxlength="40" /></div>
+          <button class="btn acc" onclick="pushPjl(true)">Enviar texto p/ barra</button>
+          <button class="btn warn" onclick="pushPjl(false)">Restaurar "Pronta"</button>
+        </div>
+        <div class="msg" id="statusMsg"></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
+          <h2 style="margin:0;" id="previewTitle">Preview em Tempo Real</h2>
+          <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+            <input id="fGuides" type="checkbox" onchange="refreshPreview()" /> Mostrar guias
+          </label>
+        </div>
+        <div class="preview-box">
+          <img id="previewImg" alt="Preview do visor" />
+        </div>
+        <div class="row" style="margin-top:14px;">
+          <button class="btn" style="flex:1;" onclick="downloadImg('jpg')">Salvar &amp; Baixar JPG</button>
+          <button class="btn acc" style="flex:1;" onclick="downloadImg('png')">Salvar &amp; Baixar PNG</button>
+        </div>
+        <div style="font-size:0.78rem; color:var(--muted); margin-top:6px;">
+          Importante: depois de baixar/salvar, suba o arquivo atualizado no EWS da MX611 (Configurações gerais → Imagem de fundo personalizada) e clique em Enviar.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/visor.js?v=__ASSET_V__"></script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#090b10" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest-parceiro.json" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <title>Portal da Loja — Meu Totem</title>
+  <link rel="stylesheet" href="/static/styles.css?v=__ASSET_V__" />
+</head>
+<body class="page-partner">
+  <div id="loginBox" class="wrap" style="max-width: 360px; margin-top: 72px;">
+    <div class="card">
+      <h1 style="margin-bottom:4px;">Portal da Loja</h1>
+      <p style="margin:0 0 18px; font-size:0.84rem; color:var(--muted);">Acompanhe seus ganhos e o status do totem (PIN inicial: 0000)</p>
+      <div class="field">
+        <label for="pinInput">PIN da Loja</label>
+        <input id="pinInput" type="password" inputmode="numeric" placeholder="••••" onkeydown="if(event.key==='Enter') doLogin()" />
+      </div>
+      <button class="btn" style="width:100%; margin-top:14px; padding:12px;" onclick="doLogin()">Entrar</button>
+      <div id="loginErr" style="color:#f87171; font-size:0.83rem; margin-top:10px; text-align:center;"></div>
+    </div>
+  </div>
+
+  <div id="appBox" class="wrap hidden">
+    <div class="topbar">
+      <div>
+        <h1 id="storeName">Meu Totem</h1>
+        <div style="font-size:0.8rem; color:var(--muted);" id="periodLabel">Resumo de ganhos</div>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button class="btn secondary" onclick="refreshPartner()">Atualizar</button>
+        <button class="btn secondary" onclick="logout()">Sair</button>
+      </div>
+    </div>
+
+    <div id="statusHero" class="status-hero ok">
+      <div id="statusIcon"></div>
+      <div>
+        <div class="title" id="statusTitle">Verificando...</div>
+        <div class="detail" id="statusDetail"></div>
+      </div>
+    </div>
+
+    <div class="nav" id="periodBar">
+      <button class="nav-btn" data-p="today" onclick="setPeriod('today')">Hoje</button>
+      <button class="nav-btn active" data-p="month" onclick="setPeriod('month')">Este Mês</button>
+      <button class="nav-btn" data-p="prev_month" onclick="setPeriod('prev_month')">Mês Passado</button>
+      <button class="nav-btn" data-p="all" onclick="setPeriod('all')">Tudo</button>
+    </div>
+
+    <div class="grid-kpi">
+      <div class="kpi highlight">
+        <div class="k" id="shareLabel">Seu Repasse</div>
+        <div class="v" id="pShare" style="color:#34d399;">R$ 0,00</div>
+      </div>
+      <div class="kpi">
+        <div class="k">Total Vendido no Ponto</div>
+        <div class="v" id="pGross">R$ 0,00</div>
+      </div>
+      <div class="kpi">
+        <div class="k">Folhas / Páginas Pagas</div>
+        <div class="v" id="pPages">0</div>
+      </div>
+      <div class="kpi">
+        <div class="k">Atendimentos Concluídos</div>
+        <div class="v" id="pJobs">0</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Últimos Atendimentos no Ponto</h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Data / Hora</th><th>Serviço</th><th>Págs</th><th>Valor</th><th>Status</th></tr>
+          </thead>
+          <tbody id="partnerJobs"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/partner.js?v=__ASSET_V__"></script>
+</body>
+</html>
