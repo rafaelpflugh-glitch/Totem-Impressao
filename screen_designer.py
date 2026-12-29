@@ -1,4 +1,3 @@
-import hmac
 import io
 import json
 import socket
@@ -13,6 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 import database as db
 import security
 import ui
+from services.state import require_admin
 
 BASE_DIR = Path(__file__).parent
 
@@ -47,7 +47,7 @@ def load_visor_config() -> Dict[str, Any]:
         except Exception:
             pass
     if not cfg.get("footer"):
-        cfg["footer"] = db.get_setting("machine_name", "Totem Print")
+        cfg["footer"] = db.get_setting("machine_name", "PrintFácil")
     return cfg
 
 
@@ -55,7 +55,16 @@ def save_visor_config(updates: Dict[str, Any]) -> Dict[str, Any]:
     cfg = load_visor_config()
     for k in DEFAULT_VISOR_CONFIG.keys():
         if k in updates:
-            cfg[k] = updates[k]
+            default = DEFAULT_VISOR_CONFIG[k]
+            if isinstance(default, bool):
+                cfg[k] = bool(updates[k])
+            elif isinstance(default, int):
+                try:
+                    cfg[k] = max(0, min(1600, int(updates[k])))
+                except (TypeError, ValueError):
+                    raise HTTPException(400, f"Valor inválido para '{k}'.")
+            else:
+                cfg[k] = str(updates[k] or "")[:120]
     db.update_settings({"visor_config": json.dumps(cfg, ensure_ascii=False)})
     return cfg
 
@@ -217,7 +226,8 @@ def sync_local_files(cfg: Dict[str, Any], client_url: str) -> None:
 
 
 def send_pjl_display_message(ip: str, message: str) -> None:
-    safe_msg = (message or "").replace('"', "'").strip()[:40]
+    # Sem quebras de linha: não pode virar outro comando PJL
+    safe_msg = "".join(c for c in (message or "") if c.isprintable()).replace('"', "'").strip()[:40]
     uel = b"\x1b%-12345X"
     cmd = uel + f'@PJL\r\n@PJL RDYMSG DISPLAY="{safe_msg}"\r\n'.encode("latin-1", errors="ignore") + uel
     with socket.create_connection((ip, 9100), timeout=5.0) as sock:
@@ -231,13 +241,7 @@ def create_router(get_client_url: Callable[[], str]) -> APIRouter:
     router = APIRouter()
 
     def _check_pin(pin_val: Optional[str], request: Request) -> None:
-        ip = security.get_client_ip(request)
-        security.pin_guard.assert_not_locked("admin", ip)
-        expected = db.get_setting("admin_pin", "1234")
-        if not pin_val or not hmac.compare_digest(pin_val, expected):
-            security.pin_guard.record_failure("admin", ip)
-            raise HTTPException(401, "PIN inválido")
-        security.pin_guard.record_success("admin", ip)
+        require_admin(pin_val, request=request)
 
     @router.get("/visor", response_class=HTMLResponse)
     def visor_page() -> str:
@@ -271,10 +275,9 @@ def create_router(get_client_url: Callable[[], str]) -> APIRouter:
         fmt: str = Query(default="png"),
         guides: int = Query(default=0),
         download: int = Query(default=0),
-        pin: Optional[str] = Query(default=None),
         x_admin_pin: Optional[str] = Header(default=None),
     ) -> Response:
-        _check_pin(x_admin_pin or pin, request)
+        _check_pin(x_admin_pin, request)
         cfg = load_visor_config()
         url = get_client_url()
         img = render_visor_image(cfg, url, show_guides=bool(guides))

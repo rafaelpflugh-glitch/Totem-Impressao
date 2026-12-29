@@ -7,7 +7,7 @@ import alerts
 import database as db
 from config import DAILY_SUMMARY_HOUR, LOW_SUPPLY_THRESHOLD_PCT, PRINTER_OFFLINE_ALERT_S
 from logger import get_logger
-from services.maintenance import _cleanup_expired_files, cleanup_job_files
+from services.maintenance import _cleanup_expired_files
 from services.print_worker import print_lock
 from services.state import is_maintenance_active, live_state
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
@@ -76,7 +76,7 @@ def maybe_send_daily_summary(now: Optional[datetime] = None) -> bool:
     if s.get("last_daily_summary_date", "").strip() == today_key:
         return False
     report = db.get_financial_report(period="today")
-    body = build_daily_summary_text(s.get("machine_name", "Totem Print"), report)
+    body = build_daily_summary_text(s.get("machine_name", "PrintFácil"), report)
     sent = alerts.send_alert(
         f"daily_summary_{today_key}",
         "📊 Resumo Diário do Totem (19h)",
@@ -115,13 +115,10 @@ def _maybe_send_keep_awake(settings: Dict[str, str]) -> None:
 
 def snmp_watchdog_loop() -> None:
     global _printer_offline_since
+    last_error = ""
     while True:
         try:
             _cleanup_expired_files()
-            s_exp = db.get_settings()
-            exp_mins = int(s_exp.get("pix_expire_minutes", "10") or 10)
-            for expired_id in db.expire_stale_awaiting_jobs(exp_mins):
-                cleanup_job_files(expired_id)
 
             if not print_lock.locked():
                 snap = _refresh_snapshot()
@@ -151,6 +148,7 @@ def snmp_watchdog_loop() -> None:
                     and snap.online
                     and snap.life_count is not None
                     and snap.status == "idle"
+                    and not print_lock.locked()  # pedido começou durante a leitura SNMP
                 ):
                     prev_str = s.get("last_audited_counter", "").strip()
                     if not prev_str:
@@ -178,6 +176,10 @@ def snmp_watchdog_loop() -> None:
                             )
                         elif snap.life_count < prev_c:
                             db.update_settings({"last_audited_counter": snap.life_count})
-        except Exception:
-            pass
+            last_error = ""
+        except Exception as exc:
+            # Registra uma vez por erro distinto para não inundar o log a cada 3 s
+            if repr(exc) != last_error:
+                last_error = repr(exc)
+                logger.exception("Erro no watchdog SNMP")
         time.sleep(3.0)

@@ -9,6 +9,7 @@ import requests
 from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter
 
+from config import MAX_PDF_PAGES
 from logger import get_logger
 
 logger = get_logger(__name__)
@@ -78,8 +79,9 @@ def check_escl_adf_status(ip: str, timeout: float = 8.0) -> Tuple[str, str]:
     try:
         resp = requests.get(f"{base_url}/eSCL/ScannerStatus", timeout=timeout)
     except requests.RequestException as exc:
+        logger.error("Scanner %s sem comunicação: %s", ip, exc)
         raise ScanError(
-            f"Sem comunicação com o scanner ({ip}): {exc}",
+            "Scanner sem comunicação no momento. Tente novamente em alguns minutos.",
             status_code=502,
             code="SCANNER_UNREACHABLE",
             alert_admin=False,
@@ -181,8 +183,9 @@ def scan_from_escl(
             timeout=15,
         )
     except requests.RequestException as exc:
+        logger.error("Scanner %s sem comunicação: %s", ip, exc)
         raise ScanError(
-            f"Sem comunicação com o scanner ({ip}): {exc}",
+            "Scanner sem comunicação no momento. Tente novamente em alguns minutos.",
             status_code=502,
             code="SCANNER_UNREACHABLE",
         ) from exc
@@ -210,7 +213,7 @@ def scan_from_escl(
         )
     if resp.status_code not in (200, 201):
         raise ScanError(
-            f"Scanner recusou iniciar ({resp.status_code}): {resp.text[:160]}",
+            f"O scanner recusou iniciar a leitura (código {resp.status_code}). Tente novamente.",
             status_code=502,
             code="SCAN_START_FAILED",
         )
@@ -229,13 +232,25 @@ def scan_from_escl(
 
     try:
         while time.monotonic() < deadline:
-            doc_resp = requests.get(f"{job_url}/NextDocument", timeout=30)
+            try:
+                doc_resp = requests.get(f"{job_url}/NextDocument", timeout=30)
+            except requests.RequestException as exc:
+                logger.error("Scanner %s caiu durante a leitura: %s", ip, exc)
+                raise ScanError(
+                    "O scanner perdeu a comunicação durante a leitura. Recoloque as folhas e tente novamente.",
+                    status_code=502,
+                    code="SCANNER_UNREACHABLE",
+                ) from exc
 
             if doc_resp.status_code == 200 and doc_resp.content:
                 pages.append(doc_resp.content)
                 # No vidro só existe 1 folha por acionamento
                 if norm_source != "Feeder":
                     break
+                if len(pages) >= MAX_PDF_PAGES:
+                    break
+                # O prazo vale por folha: um lote grande não pode sair cortado pela metade
+                deadline = time.monotonic() + timeout_seconds
                 continue
 
             if doc_resp.status_code == 503:

@@ -2,10 +2,11 @@ from contextlib import contextmanager
 import secrets
 import sqlite3
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-DB_PATH = Path(__file__).parent / "totem.db"
+from config import DATA_DIR
+
+DB_PATH = DATA_DIR / "totem.db"
 
 DEFAULT_SETTINGS: Dict[str, str] = {
     "machine_id": "tabacaria_01",
@@ -67,6 +68,7 @@ def get_conn() -> Iterator[sqlite3.Connection]:
 
 
 def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with get_conn() as conn:
         conn.executescript(
             """
@@ -98,7 +100,9 @@ def init_db() -> None:
                 count_before INTEGER,
                 count_after INTEGER,
                 actual_delta INTEGER DEFAULT 0,
-                message TEXT DEFAULT ''
+                message TEXT DEFAULT '',
+                pix_mode TEXT DEFAULT '',
+                refund_amount REAL
             );
 
             CREATE TABLE IF NOT EXISTS maintenance_logs (
@@ -133,6 +137,16 @@ def init_db() -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN color_mode TEXT DEFAULT 'bw'")
         if "download_token" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN download_token TEXT DEFAULT ''")
+
+        if "pix_mode" not in cols:
+            # Gateway que criou a cobrança: estorno e consulta usam sempre o mesmo
+            conn.execute("ALTER TABLE jobs ADD COLUMN pix_mode TEXT DEFAULT ''")
+            conn.execute("UPDATE jobs SET pix_mode = 'MOCK' WHERE pix_txid LIKE 'MOCK%'")
+        if "refund_amount" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN refund_amount REAL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, updated_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_txid ON jobs(pix_txid)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)")
 
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -219,7 +233,17 @@ def recover_stuck_jobs() -> int:
             """,
             (now_iso(),),
         )
-        return int(cur.rowcount or 0)
+        # Estorno que estava em andamento quando o processo caiu: volta para a fila de reenvio
+        cur_ref = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'REFUND_ERROR', updated_at = ?,
+                message = message || ' | Reinicio durante o estorno — reenviar pelo painel.'
+            WHERE status = 'LATE_PAYMENT_REFUND'
+            """,
+            (now_iso(),),
+        )
+        return int(cur.rowcount or 0) + int(cur_ref.rowcount or 0)
 
 
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
@@ -273,6 +297,30 @@ def expire_stale_awaiting_jobs(expire_minutes: int = 10) -> List[str]:
         return ids
 
 
+def expire_job(job_id: str) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE jobs
+            SET status = 'EXPIRED', updated_at = ?, message = 'Pix expirado por tempo limite.'
+            WHERE id = ? AND status = 'AWAITING_PAYMENT'
+            """,
+            (now_iso(), job_id),
+        )
+        return cur.rowcount == 1
+
+
+def get_jobs_by_status(status: str, updated_within_minutes: Optional[int] = None) -> List[Dict[str, Any]]:
+    sql, params = "SELECT * FROM jobs WHERE status = ?", [status]
+    if updated_within_minutes is not None:
+        cutoff = datetime.now() - timedelta(minutes=updated_within_minutes)
+        sql += " AND updated_at >= ?"
+        params.append(cutoff.strftime("%Y-%m-%d %H:%M:%S"))
+    with get_conn() as conn:
+        rows = conn.execute(sql + " ORDER BY updated_at", params).fetchall()
+    return [dict(r) for r in rows]
+
+
 def claim_late_payment_refund(job_id: str, message: str, e2e_id: str = "") -> bool:
     """Trava atomicamente um job EXPIRED para disparo único de estorno por pagamento atrasado."""
     with get_conn() as conn:
@@ -296,6 +344,45 @@ def update_job(job_id: str, **fields: Any) -> None:
     vals = list(fields.values()) + [job_id]
     with get_conn() as conn:
         conn.execute(f"UPDATE jobs SET {cols} WHERE id = ?", vals)
+
+
+def update_job_if_status(job_id: str, expected_status: str, **fields: Any) -> bool:
+    """UPDATE condicional: só grava se o pedido ainda estiver no status esperado."""
+    fields["updated_at"] = now_iso()
+    cols = ", ".join(f"{k} = ?" for k in fields)
+    with get_conn() as conn:
+        cur = conn.execute(
+            f"UPDATE jobs SET {cols} WHERE id = ? AND status = ?",
+            [*fields.values(), job_id, expected_status],
+        )
+        return cur.rowcount == 1
+
+
+def job_retained_amount(job: Dict[str, Any]) -> float:
+    """Valor que ficou com o totem depois do estorno (0 se foi devolvido por inteiro)."""
+    amount = float(job.get("amount") or 0.0)
+    if job.get("status") == "COMPLETED":
+        return round(amount, 2)
+    if job.get("status") == "REFUNDED" and job.get("refund_amount") is not None:
+        return round(max(0.0, amount - float(job["refund_amount"])), 2)
+    return 0.0
+
+
+def job_billed_pages(job: Dict[str, Any]) -> int:
+    pages = int(job.get("total_billable_pages") or 0)
+    if job.get("status") == "COMPLETED":
+        return pages
+    amount = float(job.get("amount") or 0.0)
+    if amount <= 0:
+        return 0
+    return round(pages * job_retained_amount(job) / amount)
+
+
+def _live_filter() -> str:
+    """Com gateway real ativo, pedidos simulados (MOCK) não entram no fechamento."""
+    if get_setting("pix_mode", "MOCK").upper() == "MOCK":
+        return "1 = 1"
+    return "COALESCE(pix_mode, '') != 'MOCK'"
 
 
 def get_active_maintenance() -> Optional[Dict[str, Any]]:
@@ -434,16 +521,17 @@ def _period_bounds(period: str) -> Tuple[str, Optional[str], Optional[str], str]
 
 
 def get_jobs_for_export(period: str = "month") -> List[Dict[str, Any]]:
+    live = _live_filter()
     _, start, end, _ = _period_bounds(period)
     with get_conn() as conn:
         if start and end:
             rows = conn.execute(
-                "SELECT * FROM jobs WHERE created_at BETWEEN ? AND ? ORDER BY created_at DESC",
+                f"SELECT * FROM jobs WHERE {live} AND created_at BETWEEN ? AND ? ORDER BY created_at DESC",
                 (start, end),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM jobs ORDER BY created_at DESC"
+                f"SELECT * FROM jobs WHERE {live} ORDER BY created_at DESC"
             ).fetchall()
     return [dict(r) for r in rows]
 
@@ -460,12 +548,14 @@ def get_jobs_for_month(month: str) -> List[Dict[str, Any]]:
     end_dt = next_month - timedelta(seconds=1)
     start_str = start_dt.strftime("%Y-%m-%d %H:%M:%S")
     end_str = end_dt.strftime("%Y-%m-%d %H:%M:%S")
+    live = _live_filter()
     with get_conn() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT * FROM jobs
             WHERE created_at BETWEEN ? AND ?
               AND status IN ('COMPLETED', 'REFUNDED')
+              AND {live}
             ORDER BY created_at ASC
             """,
             (start_str, end_str),
@@ -477,6 +567,7 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
     s = get_settings()
     share_pct = float(s.get("revenue_share_pct", "20.0") or 20.0)
     p_key, start, end, label = _period_bounds(period)
+    live = _live_filter()
 
     def _where(col: str, extra: str = "") -> Tuple[str, Tuple[Any, ...]]:
         clauses = []
@@ -490,31 +581,24 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
         return sql, tuple(params)
 
     with get_conn() as conn:
-        w_done, p_done = _where("created_at", "status = 'COMPLETED'")
-        done = conn.execute(
-            f"""
-            SELECT
-                COUNT(*) AS total_jobs,
-                COALESCE(SUM(total_billable_pages), 0) AS billed_pages,
-                COALESCE(SUM(amount), 0.0) AS gross_revenue
-            FROM jobs
-            {w_done}
-            """,
-            p_done,
-        ).fetchone()
-
-        w_ref, p_ref = _where("created_at", "status = 'REFUNDED'")
-        refunds = conn.execute(
-            f"SELECT COUNT(*) AS cnt, COALESCE(SUM(amount), 0.0) AS total FROM jobs {w_ref}",
-            p_ref,
-        ).fetchone()
+        w_done, p_done = _where("created_at", f"status IN ('COMPLETED', 'REFUNDED') AND {live}")
+        closed = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT status, amount, refund_amount, total_billable_pages "
+                f"FROM jobs {w_done}",
+                p_done,
+            ).fetchall()
+        ]
+        completed = [j for j in closed if j["status"] == "COMPLETED"]
+        refunded = [j for j in closed if j["status"] == "REFUNDED"]
 
         ref_err = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'REFUND_ERROR'"
+            f"SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'REFUND_ERROR' AND {live}"
         ).fetchone()
 
         pending_aud = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'PENDING_AUDIT'"
+            f"SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'PENDING_AUDIT' AND {live}"
         ).fetchone()
 
         w_m, p_m = _where("started_at", "active = 0")
@@ -529,7 +613,7 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
             p_d,
         ).fetchone()
 
-        w_rj, p_rj = _where("created_at")
+        w_rj, p_rj = _where("created_at", live)
         recent_jobs = [
             dict(r)
             for r in conn.execute(
@@ -556,7 +640,8 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
             ).fetchall()
         ]
 
-    gross = round(float(done["gross_revenue"]), 2)
+    # Estorno parcial: as folhas que saíram continuam contando como receita
+    gross = round(sum(job_retained_amount(j) for j in closed), 2)
     partner_share = round(gross * (share_pct / 100.0), 2)
     net_owner = round(gross - partner_share, 2)
 
@@ -564,14 +649,16 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
         "period": p_key,
         "period_label": label,
         "summary": {
-            "completed_jobs": int(done["total_jobs"]),
-            "billed_pages": int(done["billed_pages"]),
+            "completed_jobs": len(completed),
+            "billed_pages": sum(job_billed_pages(j) for j in closed),
             "gross_revenue": gross,
             "revenue_share_pct": share_pct,
             "partner_share": partner_share,
             "net_owner": net_owner,
-            "refunded_jobs": int(refunds["cnt"]),
-            "refunded_amount": round(float(refunds["total"]), 2),
+            "refunded_jobs": len(refunded),
+            "refunded_amount": round(
+                sum(float(j["amount"]) - job_retained_amount(j) for j in refunded), 2
+            ),
             "refund_error_count": int(ref_err["cnt"]),
             "pending_audit_count": int(pending_aud["cnt"]),
             "maintenance_pages": int(maint["pages"]),

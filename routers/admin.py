@@ -1,6 +1,8 @@
 import csv
 import io
+import math
 import re
+import threading
 import uuid
 from dataclasses import asdict
 from datetime import datetime
@@ -19,10 +21,9 @@ import screen_designer
 import security
 import ui
 from logger import get_logger
-from pix_gateway import get_pix_gateway, refund_with_retry
 from printer_io import print_pdf_and_audit
 from services import state as st
-from services.print_worker import calc_proportional_refund, print_lock
+from services.print_worker import calc_proportional_refund, expected_counter_delta, print_lock, refund_job
 from services.state import (
     _build_low_supply_alerts,
     _load_font,
@@ -33,13 +34,54 @@ from services.state import (
     live_state,
     require_admin,
     require_partner,
-    resolve_runtime,
 )
 from services.watchdog import _refresh_snapshot
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
 
 router = APIRouter()
 logger = get_logger(__name__)
+_refund_lock = threading.Lock()  # clique duplo no painel não dispara dois estornos
+
+SECRET_KEYS = ("mp_access_token", "inter_client_secret", "telegram_bot_token")
+SECRET_MASK = "••••••••"
+_CHOICES = {
+    "pix_mode": {"MOCK", "MERCADO_PAGO", "INTER_PJ"},
+    "duplex_counter_mode": {"per_face", "per_sheet"},
+    "print_protocol": {"ipp", "raw9100"},
+    "printer_supports_color": {"0", "1"},
+    "keep_awake_enabled": {"0", "1"},
+    "require_scan_presence_code": {"0", "1"},
+    "allow_flatbed": {"0", "1"},
+}
+
+
+def csv_safe(value: Any) -> str:
+    """Nome de arquivo vem do cliente: impede que o Excel o execute como fórmula."""
+    text = str(value if value is not None else "")
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def _validate_settings(clean: Dict[str, Any], current: Dict[str, str]) -> None:
+    for key, options in _CHOICES.items():
+        if key in clean and clean[key] not in options:
+            raise HTTPException(400, f"Opção inválida para '{key}'.")
+    for key, label in (("admin_pin", "PIN técnico"), ("partner_pin", "PIN da loja")):
+        if key in clean and clean[key] != current.get(key) and not re.fullmatch(r"[A-Za-z0-9]{4,32}", clean[key]):
+            raise HTTPException(400, f"{label}: use de 4 a 32 letras ou números, sem espaços.")
+    if "machine_id" in clean and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", clean["machine_id"]):
+        raise HTTPException(400, "ID da máquina: use apenas letras, números, hífen e sublinhado.")
+    if clean.get("public_base_url") and not re.fullmatch(r"https?://[^\s/]+(/\S*)?", clean["public_base_url"]):
+        raise HTTPException(400, "A URL pública deve começar com https://")
+
+    final = {**current, **clean}
+    if final.get("pix_mode", "MOCK") != "MOCK":
+        admin_pin, partner_pin = final.get("admin_pin", ""), final.get("partner_pin", "")
+        if len(admin_pin) < 6 or partner_pin in ("0000", "1234") or partner_pin == admin_pin:
+            raise HTTPException(
+                400,
+                "Antes de ativar o Pix real, defina um PIN técnico com 6 ou mais caracteres "
+                "e um PIN da loja diferente dele e do padrão 0000.",
+            )
 
 
 class PinLoginReq(BaseModel):
@@ -375,7 +417,12 @@ def admin_get_settings(
     x_admin_pin: Optional[str] = Header(default=None),
 ) -> Dict[str, str]:
     require_admin(x_admin_pin, request=request)
-    return db.get_settings()
+    s = db.get_settings()
+    s.pop("presence_secret", None)
+    for key in SECRET_KEYS:
+        if s.get(key):
+            s[key] = SECRET_MASK
+    return s
 
 
 @router.post("/api/admin/settings")
@@ -419,7 +466,15 @@ def admin_save_settings(
         "telegram_bot_token",
         "telegram_chat_id",
     }
-    clean = {k: v for k, v in payload.items() if k in allowed}
+    clean = {
+        k: str(v if v is not None else "").strip()
+        for k, v in payload.items()
+        if k in allowed and not (k in SECRET_KEYS and v == SECRET_MASK)
+    }
+    # PIN em branco mantém o atual (nunca volta para o padrão de fábrica)
+    for key in ("admin_pin", "partner_pin"):
+        if key in clean and not clean[key]:
+            del clean[key]
     numeric_bounds = {
         "price_first_page": (0.01, 500.0, 2),
         "price_extra_page": (0.0, 500.0, 2),
@@ -435,17 +490,20 @@ def admin_save_settings(
                 val = float(str(clean[k]).replace(",", ".").strip())
             except ValueError:
                 raise HTTPException(400, f"Valor numérico inválido para '{k}'.")
+            if not math.isfinite(val):
+                raise HTTPException(400, f"Valor numérico inválido para '{k}'.")
             val = max(lo, min(hi, val))
             clean[k] = str(int(round(val))) if dec == 0 else f"{val:.{dec}f}"
 
+    current = db.get_settings()
+    _validate_settings(clean, current)
+
     if "maintenance_mode" in clean:
-        m_on = str(clean["maintenance_mode"]).strip().lower() in ("1", "true", "yes", "on")
+        m_on = clean["maintenance_mode"].lower() in ("1", "true", "yes", "on")
         clean["maintenance_mode"] = "1" if m_on else "0"
-        clean["machine_mode"] = "MAINTENANCE" if m_on else "ONLINE"
-        if not m_on:
-            active_m = db.get_active_maintenance()
-            if active_m:
-                db.finish_maintenance(int(active_m["id"]), live_state["snapshot"].life_count)
+        # Só age se mudou: salvar um preço não pode encerrar uma manutenção em andamento
+        if m_on != is_maintenance_active(current):
+            _set_maintenance(m_on, "MANUTENCAO", current, live_state["snapshot"].life_count)
     db.update_settings(clean)
     _refresh_snapshot()
     return {"ok": True}
@@ -459,7 +517,7 @@ def admin_test_telegram(
     require_admin(x_admin_pin, request=request)
     ok, msg = alerts.send_alert_sync(
         "✅ Teste de Alerta Telegram",
-        "Conexão de alertas operacionais do Totem Print validada com sucesso!",
+        "Conexão de alertas operacionais do PrintFácil validada com sucesso!",
     )
     return {"ok": ok, "message": msg}
 
@@ -547,6 +605,7 @@ def admin_export_csv(
             "Paginas_Faturadas",
             "Duplex",
             "Valor_BRL",
+            "Valor_Estornado_BRL",
             "Status",
             "Contador_Antes",
             "Contador_Depois",
@@ -559,14 +618,15 @@ def admin_export_csv(
                 r["created_at"],
                 r["id"],
                 r["job_type"],
-                r["filename"],
+                csv_safe(r["filename"]),
                 r["total_billable_pages"],
                 "Sim" if r["duplex"] else "Nao",
                 f"{float(r['amount']):.2f}".replace(".", ","),
+                f"{float(r['refund_amount'] or 0):.2f}".replace(".", ",") if r["status"] == "REFUNDED" else "",
                 r["status"],
                 r["count_before"] if r["count_before"] is not None else "",
                 r["count_after"] if r["count_after"] is not None else "",
-                r["message"] or "",
+                csv_safe(r["message"]),
             ]
         )
 
@@ -606,39 +666,77 @@ def admin_retry_refund(
     x_admin_pin: Optional[str] = Header(default=None),
 ) -> Dict[str, Any]:
     require_admin(x_admin_pin, request=request)
-    job = db.get_job(job_id)
-    if not job:
-        raise HTTPException(404, "Pedido não encontrado.")
-    if job["status"] != "REFUND_ERROR":
-        raise HTTPException(
-            409,
-            f"Reenvio de estorno permitido apenas para REFUND_ERROR (atual: {job['status']}).",
-        )
-    s = db.get_settings()
-    expected_total = max(1, int(job.get("total_billable_pages") or 1))
-    actual_delta = int(job.get("actual_delta") or 0)
-    refund_amt = (
-        calc_proportional_refund(float(job["amount"]), expected_total, actual_delta)
-        if actual_delta > 0
-        else round(float(job["amount"]), 2)
-    )
-    if refund_amt <= 0:
-        raise HTTPException(409, "Todas as páginas deste pedido já foram contabilizadas.")
-    gw = resolve_runtime("get_pix_gateway", get_pix_gateway)(s)
-    ref_fn = resolve_runtime("refund_with_retry", refund_with_retry)
-    res = ref_fn(
-        gw,
-        txid=job.get("pix_txid") or job_id,
-        e2e_id=job.get("pix_e2e_id") or "",
-        amount=refund_amt,
-        reason="ADMIN_RETRY",
-    )
-    if res.success:
-        logger.info("job=%s estorno manual reenviado com sucesso (R$ %.2f)", job_id, refund_amt)
-        db.update_job(job_id, status="REFUNDED", message=f"[Reenvio R$ {refund_amt:.2f}] {res.message}")
-    else:
-        logger.error("job=%s falha no reenvio manual de estorno: %s", job_id, res.message)
+    with _refund_lock:
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "Pedido não encontrado.")
+        if job["status"] != "REFUND_ERROR":
+            raise HTTPException(
+                409,
+                f"Reenvio de estorno permitido apenas para REFUND_ERROR (atual: {job['status']}).",
+            )
+        amount = _refund_due(job)
+        if amount <= 0:
+            raise HTTPException(409, "Todas as páginas deste pedido já foram contabilizadas.")
+        res = refund_job(job, amount, "ADMIN_RETRY", f"[Reenvio R$ {amount:.2f}]")
     return {"ok": res.success, "message": res.message}
+
+
+def _refund_due(job: Dict[str, Any]) -> float:
+    """Valor a devolver: o da tentativa anterior ou, se não houver, o proporcional ao contador."""
+    if job.get("refund_amount") is not None:
+        return round(float(job["refund_amount"]), 2)
+    delta = int(job.get("actual_delta") or 0)
+    if delta <= 0:
+        return round(float(job["amount"]), 2)
+    expected = (
+        expected_counter_delta(job, db.get_settings())
+        if job.get("selected_pages")
+        else max(1, int(job.get("total_billable_pages") or 1))
+    )
+    return calc_proportional_refund(float(job["amount"]), expected, delta)
+
+
+class ResolveAuditReq(BaseModel):
+    action: str  # delivered | refund
+
+
+@router.post("/api/admin/jobs/{job_id}/resolve-audit")
+def admin_resolve_audit(
+    job_id: str,
+    req: ResolveAuditReq,
+    request: Request,
+    x_admin_pin: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Encerra um PENDING_AUDIT após conferência: folhas entregues ou devolução integral."""
+    require_admin(x_admin_pin, request=request)
+    if req.action not in ("delivered", "refund"):
+        raise HTTPException(400, "Ação inválida.")
+    with _refund_lock:
+        job = db.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "Pedido não encontrado.")
+        if job["status"] != "PENDING_AUDIT":
+            raise HTTPException(409, f"Pedido não está em auditoria (atual: {job['status']}).")
+        if req.action == "delivered":
+            db.update_job(
+                job_id, status="COMPLETED", message=f"{job.get('message') or ''} | Entrega confirmada no painel."
+            )
+            logger.info("job=%s auditoria encerrada: entregue", job_id)
+            return {"ok": True, "message": "Pedido marcado como entregue."}
+        res = refund_job(job, float(job["amount"]), "ADMIN_AUDIT_REFUND", "Estornado após auditoria")
+    return {"ok": res.success, "message": res.message}
+
+
+def _set_maintenance(enable: bool, reason: str, settings: Dict[str, str], counter: Optional[int]) -> None:
+    active = db.get_active_maintenance()
+    if enable and not active:
+        db.start_maintenance(settings["machine_id"], reason[:60], counter)
+    elif not enable and active:
+        db.finish_maintenance(int(active["id"]), counter)
+    db.update_settings(
+        {"maintenance_mode": "1" if enable else "0", "machine_mode": "MAINTENANCE" if enable else "ONLINE"}
+    )
 
 
 @router.post("/api/admin/maintenance")
@@ -649,20 +747,7 @@ def admin_maintenance(
 ) -> Dict[str, Any]:
     require_admin(x_admin_pin, request=request)
     snap = _refresh_snapshot()
-    s = db.get_settings()
-    active = db.get_active_maintenance()
-
-    if req.enable:
-        if not active:
-            db.start_maintenance(s["machine_id"], req.reason, snap.life_count)
-        db.update_settings({"maintenance_mode": "1"})
-    else:
-        if active:
-            db.finish_maintenance(int(active["id"]), snap.life_count)
-        else:
-            db.update_settings({"machine_mode": "ONLINE"})
-        db.update_settings({"maintenance_mode": "0"})
-
+    _set_maintenance(req.enable, req.reason, db.get_settings(), snap.life_count)
     return {"ok": True, "machine_mode": db.get_setting("machine_mode")}
 
 
@@ -684,6 +769,7 @@ def admin_dashboard(
         "machine_name": s["machine_name"],
         "machine_mode": "MAINTENANCE" if is_maintenance_active(s) else "ONLINE",
         "pix_mode": s.get("pix_mode", "MOCK"),
+        "weak_pins": len(s.get("admin_pin", "")) < 6 or s.get("partner_pin") in ("0000", "1234"),
         "supports_color": s.get("printer_supports_color", "0") == "1",
         "detected_color": bool(snap.is_color),
         "require_scan_code": s.get("require_scan_presence_code", "0") == "1",
@@ -739,19 +825,23 @@ def partner_dashboard(
         "FAILED": "Falhou",
         "REFUND_ERROR": "Em suporte",
         "PENDING_AUDIT": "Em auditoria",
+        "EXPIRED": "Expirado",
+        "LATE_PAYMENT_REFUND": "Estornando",
     }
 
     clean_jobs = []
     for j in report["recent_jobs"]:
-        if j["status"] in ("DRAFT", "AWAITING_PAYMENT"):
+        if j["status"] in ("DRAFT", "AWAITING_PAYMENT", "EXPIRED"):
             continue
         clean_jobs.append(
             {
                 "created_at": j["created_at"],
                 "service": type_labels.get(j["job_type"], j["job_type"]),
-                "pages": j["total_billable_pages"],
-                "amount": j["amount"],
-                "status": status_labels.get(j["status"], j["status"]),
+                "pages": db.job_billed_pages(j) if j["status"] == "REFUNDED" else j["total_billable_pages"],
+                "amount": db.job_retained_amount(j) if j["status"] == "REFUNDED" else j["amount"],
+                "status": "Estorno parcial"
+                if j["status"] == "REFUNDED" and db.job_retained_amount(j) > 0
+                else status_labels.get(j["status"], j["status"]),
                 "is_ok": j["status"] == "COMPLETED",
             }
         )
@@ -824,20 +914,18 @@ def partner_export_csv(
 
     total_pages = 0
     total_gross = 0.0
-    total_share = 0.0
     completed_cnt = 0
     refunded_cnt = 0
 
     for r in rows:
-        amt = float(r.get("amount") or 0.0)
-        pages = int(r.get("total_billable_pages") or 0)
-        is_completed = r.get("status") == "COMPLETED"
-        row_share = round(amt * (share_pct / 100.0), 2) if is_completed else 0.0
-        if is_completed:
+        # Valor e páginas líquidos de estorno, para as linhas somarem exatamente o total
+        amt = db.job_retained_amount(r)
+        pages = db.job_billed_pages(r)
+        row_share = round(amt * (share_pct / 100.0), 2)
+        total_pages += pages
+        total_gross += amt
+        if r.get("status") == "COMPLETED":
             completed_cnt += 1
-            total_pages += pages
-            total_gross += amt
-            total_share += row_share
         else:
             refunded_cnt += 1
 
@@ -850,10 +938,14 @@ def partner_export_csv(
                 pages,
                 f"{amt:.2f}".replace(".", ","),
                 f"{row_share:.2f}".replace(".", ","),
-                status_labels.get(r.get("status", ""), r.get("status", "")),
+                "Estorno parcial"
+                if r.get("status") == "REFUNDED" and amt > 0
+                else status_labels.get(r.get("status", ""), r.get("status", "")),
             ]
         )
 
+    # Mesmo cálculo do painel: percentual sobre o total, sem acumular arredondamento por linha
+    total_share = round(round(total_gross, 2) * (share_pct / 100.0), 2)
     writer.writerow(
         [
             "TOTAIS",

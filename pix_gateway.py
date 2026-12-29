@@ -1,10 +1,13 @@
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
 import requests
+
+from config import MP_MIN_EXPIRATION_MINUTES
 
 BASE_DIR = Path(__file__).parent
 _INTER_TOKEN_CACHE: Dict[Tuple[str, str], Tuple[str, float]] = {}
@@ -36,6 +39,7 @@ class PixGateway:
         amount: float,
         description: str,
         webhook_url: Optional[str] = None,
+        expire_minutes: int = 10,
     ) -> PixCharge:
         raise NotImplementedError
 
@@ -55,6 +59,7 @@ class MockPixGateway(PixGateway):
         amount: float,
         description: str,
         webhook_url: Optional[str] = None,
+        expire_minutes: int = 10,
     ) -> PixCharge:
         txid = f"MOCK{job_id.upper()}{uuid.uuid4().hex[:10].upper()}"
         amount_str = f"{amount:.2f}"
@@ -101,6 +106,7 @@ class MercadoPagoPixGateway(PixGateway):
         amount: float,
         description: str,
         webhook_url: Optional[str] = None,
+        expire_minutes: int = 10,
     ) -> PixCharge:
         payload: Dict[str, object] = {
             "transaction_amount": round(float(amount), 2),
@@ -108,6 +114,12 @@ class MercadoPagoPixGateway(PixGateway):
             "payment_method_id": "pix",
             "external_reference": job_id,
             "payer": {"email": self.payer_email},
+            # Sem este campo o Pix valeria 24 h. O MP não aceita menos de 30 min;
+            # o que for pago depois da expiração do pedido é estornado pela conciliação.
+            "date_of_expiration": (
+                datetime.now(timezone.utc)
+                + timedelta(minutes=max(MP_MIN_EXPIRATION_MINUTES + 1, int(expire_minutes)))
+            ).isoformat(timespec="milliseconds"),
         }
         if webhook_url and webhook_url.startswith("https://"):
             payload["notification_url"] = webhook_url
@@ -147,11 +159,19 @@ class MercadoPagoPixGateway(PixGateway):
         try:
             resp = requests.post(
                 f"{self.BASE}/payments/{txid}/refunds",
-                json={},
-                headers=self._headers(idempotency_key=f"totem-refund-{txid}"),
+                # Sem "amount" o Mercado Pago devolve o pagamento INTEIRO
+                json={"amount": round(float(amount), 2)},
+                headers=self._headers(
+                    idempotency_key=f"totem-refund-{txid}-{round(float(amount) * 100)}"
+                ),
                 timeout=15,
             )
             if resp.status_code in (200, 201):
+                status = str(resp.json().get("status") or "approved").lower()
+                if status in ("rejected", "cancelled"):
+                    return PixRefund(
+                        success=False, message=f"Mercado Pago não efetivou o estorno ({status})."
+                    )
                 return PixRefund(
                     success=True,
                     message=f"Estorno automático de R$ {amount:.2f} concluído no Mercado Pago (ID {txid}).",
@@ -239,13 +259,14 @@ class InterPJPixGateway(PixGateway):
         amount: float,
         description: str,
         webhook_url: Optional[str] = None,
+        expire_minutes: int = 10,
     ) -> PixCharge:
         # Padrão Bacen exige txid alfanumérico entre 26 e 35 caracteres
         clean_id = "".join(c for c in job_id.upper() if c.isalnum())
         txid = f"TOTEM{clean_id}{uuid.uuid4().hex.upper()}"[:32]
 
         payload = {
-            "calendario": {"expiracao": 900},
+            "calendario": {"expiracao": max(60, int(expire_minutes) * 60)},
             "valor": {"original": f"{round(float(amount), 2):.2f}"},
             "chave": self.pix_key,
             "solicitacaoPagador": description[:120],
@@ -300,14 +321,24 @@ class InterPJPixGateway(PixGateway):
                 )
 
             dev_id = f"DEV{txid}"[:35]
+            dev_url = f"{self.BASE}/pix/v2/pix/{target_e2e}/devolucao/{dev_id}"
             resp = requests.put(
-                f"{self.BASE}/pix/v2/pix/{target_e2e}/devolucao/{dev_id}",
+                dev_url,
                 json={"valor": f"{round(float(amount), 2):.2f}"},
                 headers=self._headers(),
                 cert=self._cert,
                 timeout=15,
             )
+            if resp.status_code not in (200, 201):
+                # A tentativa anterior pode ter funcionado e só a resposta ter se perdido
+                prev = requests.get(dev_url, headers=self._headers(), cert=self._cert, timeout=12)
+                if prev.status_code == 200:
+                    resp = prev
             if resp.status_code in (200, 201):
+                if str(resp.json().get("status") or "").upper() == "NAO_REALIZADO":
+                    return PixRefund(
+                        success=False, message="Inter PJ não realizou a devolução (NAO_REALIZADO)."
+                    )
                 return PixRefund(
                     success=True,
                     message=f"Devolução Pix Inter PJ de R$ {amount:.2f} enviada (e2eId {target_e2e[:16]}...).",
@@ -338,6 +369,14 @@ def refund_with_retry(
         if i < attempts - 1:
             time.sleep(delay)
     return last
+
+
+def settings_for_job(settings: Dict[str, str], job: Dict[str, object]) -> Dict[str, str]:
+    """Consulta e estorno usam o gateway que criou a cobrança, mesmo que o painel tenha mudado."""
+    mode = str(job.get("pix_mode") or "").upper()
+    if not mode and str(job.get("pix_txid") or "").startswith("MOCK"):
+        mode = "MOCK"
+    return {**settings, "pix_mode": mode} if mode else settings
 
 
 def get_pix_gateway(settings: Dict[str, str]) -> PixGateway:

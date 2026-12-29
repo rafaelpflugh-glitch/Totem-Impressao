@@ -2,6 +2,7 @@ let currentJob = null;
 let pollTimer = null;
 let blockedPollTimer = null;
 let recalcTimer = null;
+let recalcChain = Promise.resolve(true);
 let publicStatus = { supports_color: false, price_first_page: 0, price_extra_page: 0, price_color_first_page: 0, price_color_extra_page: 0, price_scan_page: 0 };
 let deferredInstallPrompt = null;
 const ACTIVE_JOB_KEY = "totem_active_job_id";
@@ -447,8 +448,16 @@ function updateQuoteUI(job) {
   document.getElementById("cfgAmount").textContent = brl(job.amount);
 }
 
-async function recalcQuote() {
-  if (!currentJob || currentJob.job_type === "SCAN_PDF") return;
+// Em fila: a última escolha do cliente é sempre a última a chegar no servidor
+function recalcQuote() {
+  clearTimeout(recalcTimer);
+  recalcTimer = null;
+  recalcChain = recalcChain.then(sendQuote, sendQuote);
+  return recalcChain;
+}
+
+async function sendQuote() {
+  if (!currentJob || currentJob.job_type === "SCAN_PDF") return true;
   const err = document.getElementById("cfgErr");
   err.textContent = "";
   const body = {
@@ -466,13 +475,13 @@ async function recalcQuote() {
     const d = await res.json();
     if (!res.ok) {
       err.textContent = d.detail || "Configuração inválida";
-      document.getElementById("btnPix").disabled = true;
-    } else {
-      document.getElementById("btnPix").disabled = false;
-      updateQuoteUI(d);
+      return false;
     }
+    updateQuoteUI(d);
+    return true;
   } catch (_) {
     err.textContent = "Falha de rede ao recalcular. Tente novamente.";
+    return false;
   }
 }
 
@@ -493,7 +502,7 @@ function openPixStep(d) {
     : "Assim que o banco confirmar, libera na hora!";
 
   showOnly("stepPix");
-  if (!isMock) startPolling();
+  startPolling();
 }
 
 async function gerarPix() {
@@ -504,6 +513,8 @@ async function gerarPix() {
   err.textContent = "";
   btn.disabled = true; btn.textContent = "Gerando Pix...";
   try {
+    // Garante que páginas, cópias e cor da tela são as que serão cobradas
+    if (!(await recalcQuote())) return;
     const res = await fetch(`/api/jobs/${currentJob.id}/pix`, { method: "POST" });
     const d = await res.json();
     if (!res.ok) throw new Error(d.detail || "Não foi possível gerar o Pix");
@@ -553,7 +564,9 @@ async function copyPix() {
 function showApprovedImmediate(jobType) {
   showOnly("stepStatus");
   document.getElementById("stVisual").innerHTML = '<div class="spinner"></div>';
-  document.getElementById("stTitle").textContent = "Pagamento aprovado — preparando impressão...";
+  document.getElementById("stTitle").textContent = (jobType === "SCAN_PDF")
+    ? "Pagamento aprovado — preparando seu PDF..."
+    : "Pagamento aprovado — preparando impressão...";
   document.getElementById("stMsg").textContent = (jobType === "SCAN_PDF")
     ? "Preparando o download do seu PDF digital."
     : "Enviando documento para a impressora. Aguarde na bandeja!";
@@ -588,7 +601,7 @@ const ICON_WARN = `<svg width="54" height="54" viewBox="0 0 24 24" fill="none" s
 function buildWhatsappHelpUrl(rawSupport, shortCode) {
   const val = (rawSupport || "").trim();
   if (!val) return "";
-  const machine = publicStatus.machine_name || "Totem Print";
+  const machine = publicStatus.machine_name || "PrintFácil";
   const text = encodeURIComponent(`Olá! Preciso de ajuda com o pedido #${shortCode} no ${machine}.`);
   if (/^https?:\/\//i.test(val)) {
     return val + (val.includes("?") ? "&" : "?") + "text=" + text;
@@ -638,7 +651,7 @@ function renderJobStatus(d) {
       msg.textContent = liveMsg;
     } else {
       title.textContent = d.status === "PAID"
-        ? "Pagamento aprovado — preparando impressão..."
+        ? (d.job_type === "SCAN_PDF" ? "Pagamento aprovado — preparando seu PDF..." : "Pagamento aprovado — preparando impressão...")
         : (d.job_type === "SCAN_PDF" ? "Gerando seu PDF..." : "Imprimindo agora...");
       msg.textContent = (d.status === "PRINTING" && liveMsg)
         ? liveMsg
@@ -668,11 +681,16 @@ function renderJobStatus(d) {
     if (pollTimer) clearInterval(pollTimer);
     clearActiveJob();
     vis.innerHTML = ICON_WARN;
-    title.textContent = "Falha física — Pix devolvido";
+    title.textContent = "Pix devolvido";
     msg.textContent = d.message || "Detectamos um problema na impressora e estornamos automaticamente.";
     priv.classList.remove("hidden");
     btnNew.classList.remove("hidden");
     updateOrderSupportUI(d, true);
+  } else if (d.status === "LATE_PAYMENT_REFUND") {
+    updateOrderSupportUI(d, false);
+    vis.innerHTML = '<div class="spinner"></div>';
+    title.textContent = "Devolvendo seu Pix...";
+    msg.textContent = "O pagamento chegou depois do prazo. Estamos devolvendo o valor.";
   } else if (d.status === "EXPIRED") {
     if (pollTimer) clearInterval(pollTimer);
     clearActiveJob();
@@ -687,7 +705,7 @@ function renderJobStatus(d) {
     clearActiveJob();
     vis.innerHTML = ICON_WARN;
     title.textContent = "Verificação técnica em andamento";
-    msg.textContent = `A impressora perdeu sinal durante o pedido #${String(d.id || "").slice(0, 4).toUpperCase()}. Se sua folha não saiu, informe este código ao suporte.`;
+    msg.textContent = `Não conseguimos confirmar o pedido #${String(d.id || "").slice(0, 4).toUpperCase()}. Se sua folha não saiu, informe este código ao suporte.`;
     priv.classList.remove("hidden");
     btnNew.classList.remove("hidden");
     updateOrderSupportUI(d, true);
@@ -754,7 +772,7 @@ async function restoreActiveJobIfAny() {
       openConfig(d);
     } else if (d.status === "AWAITING_PAYMENT") {
       openPixStep(d);
-    } else if (d.status === "PAID" || d.status === "PRINTING") {
+    } else if (["PAID", "PRINTING", "LATE_PAYMENT_REFUND"].includes(d.status)) {
       renderJobStatus(d);
       startPolling();
     } else if (["COMPLETED", "REFUNDED", "EXPIRED", "PENDING_AUDIT", "REFUND_ERROR", "FAILED"].includes(d.status)) {

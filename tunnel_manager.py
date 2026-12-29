@@ -4,7 +4,12 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 from typing import Callable, Optional
+
+from logger import get_logger
+
+logger = get_logger(__name__)
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 
@@ -25,12 +30,13 @@ def find_cloudflared() -> Optional[str]:
 
 
 class QuickTunnelManager:
-    def __init__(self, local_port: int, on_url: Callable[[str], None]):
+    def __init__(self, local_port: int, on_url: Callable[[Optional[str]], None]):
         self.local_port = local_port
         self.on_url = on_url
         self.url: Optional[str] = None
         self.status: str = "Desligado"
         self._proc: Optional[subprocess.Popen] = None
+        self._stopping = False
         atexit.register(self.stop)
 
     def start(self) -> None:
@@ -65,10 +71,21 @@ class QuickTunnelManager:
                 if new_url != self.url:
                     self.url = new_url
                     self.status = "Ativo (HTTPS 4G/5G)"
-                    print(f"[TUNEL 4G] URL pública pronta: {new_url}")
+                    logger.info("Túnel 4G: URL pública pronta: %s", new_url)
                     self.on_url(new_url)
 
+        # O cloudflared encerrou: não deixa o QR apontando para uma URL morta e tenta de novo
+        self.url = None
+        self.on_url(None)
+        if not self._stopping:
+            self.status = "Túnel caiu — reconectando..."
+            logger.warning("Túnel 4G encerrou; nova tentativa em 15 s")
+            time.sleep(15)
+            if not self._stopping:
+                self.start()
+
     def stop(self) -> None:
+        self._stopping = True
         if self._proc and self._proc.poll() is None:
             try:
                 self._proc.terminate()

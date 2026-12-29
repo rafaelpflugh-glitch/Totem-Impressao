@@ -21,7 +21,8 @@ function showToast(msg, isErr = false) {
   t.textContent = msg;
   t.style.background = isErr ? "#dc2626" : "#10b981";
   t.classList.add("show");
-  setTimeout(() => t.classList.remove("show"), 2800);
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.classList.remove("show"), isErr ? 6000 : 2800);
 }
 
 function setAdminTab(tab) {
@@ -63,7 +64,11 @@ async function doLogin() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ pin }),
   });
-  if (!res.ok) { err.textContent = "PIN incorreto."; return; }
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    err.textContent = res.status === 429 ? d.detail : "PIN incorreto.";
+    return;
+  }
   adminPin = pin;
   sessionStorage.setItem("totem_admin_pin", pin);
   showApp();
@@ -138,8 +143,8 @@ async function saveSettings() {
     price_scan_page: document.getElementById("sPScan").value,
     printer_supports_color: document.getElementById("sSupportsColor").value,
     revenue_share_pct: document.getElementById("sShare").value,
-    admin_pin: document.getElementById("sPin").value.trim() || "1234",
-    partner_pin: document.getElementById("sPartnerPin").value.trim() || "0000",
+    admin_pin: document.getElementById("sPin").value.trim(),
+    partner_pin: document.getElementById("sPartnerPin").value.trim(),
     pix_mode: document.getElementById("sPixMode").value,
     mp_access_token: document.getElementById("sMpToken").value.trim(),
     mp_payer_email: document.getElementById("sMpEmail").value.trim(),
@@ -165,20 +170,26 @@ async function saveSettings() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (res.ok) {
-    adminPin = body.admin_pin;
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    showToast(d.detail || "Não foi possível salvar", true);
+    return false;
+  }
+  if (body.admin_pin) adminPin = body.admin_pin;
+  {
     sessionStorage.setItem("totem_admin_pin", adminPin);
     document.getElementById("hdrTitle").textContent = body.machine_name || "Totem Admin";
     showToast("Configurações salvas!");
     refreshAll();
   }
+  return true;
 }
 
 async function testTelegramAlert() {
   const btn = document.getElementById("btnTestTg");
   btn.disabled = true; btn.textContent = "Enviando...";
   try {
-    await saveSettings();
+    if (!(await saveSettings())) return;
     const res = await apiAdmin("/api/admin/test-telegram", { method: "POST" });
     const d = await res.json();
     showToast(d.message || "Concluído", !d.ok);
@@ -314,6 +325,7 @@ async function toggleMaintenance(enable) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enable, reason }),
   });
+  document.getElementById("sMaintMode").value = enable ? "1" : "0";
   showToast(enable ? "Modo manutenção ativado" : "Totem liberado novamente");
   refreshAll();
 }
@@ -321,7 +333,22 @@ async function toggleMaintenance(enable) {
 async function retryRefund(jobId) {
   const res = await apiAdmin(`/api/admin/jobs/${jobId}/retry-refund`, { method: "POST" });
   const d = await res.json();
-  showToast(d.message || "Concluído", !d.ok);
+  showToast(d.message || d.detail || "Concluído", !d.ok);
+  refreshAll();
+}
+
+async function resolveAudit(jobId, action) {
+  const question = action === "refund"
+    ? "Devolver o valor TOTAL deste pedido ao cliente via Pix?"
+    : "Confirmar que o cliente recebeu as folhas? O pedido será encerrado sem estorno.";
+  if (!confirm(question)) return;
+  const res = await apiAdmin(`/api/admin/jobs/${jobId}/resolve-audit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  });
+  const d = await res.json();
+  showToast(d.message || d.detail || "Concluído", !d.ok);
   refreshAll();
 }
 
@@ -351,7 +378,10 @@ async function refreshAll() {
       banners.push(`${s.refund_error_count} estorno(s) aguardando reenvio no Histórico`);
     }
     if (s.pending_audit_count > 0) {
-      banners.push(`${s.pending_audit_count} pedido(s) em PENDING_AUDIT para conferência física`);
+      banners.push(`${s.pending_audit_count} pedido(s) em auditoria: confira e resolva no Histórico`);
+    }
+    if (d.weak_pins) {
+      banners.push("PIN técnico curto ou PIN da loja padrão: troque em Configurações antes de ativar o Pix real");
     }
     const ab = document.getElementById("alertBanner");
     if (banners.length) {
@@ -365,7 +395,7 @@ async function refreshAll() {
     if (d.tunnel_url) {
       tb.className = "pill ok"; tb.innerHTML = '<span class="dot"></span>HTTPS Público';
     } else {
-      tb.className = "pill warn"; tb.innerHTML = `<span class="dot"></span>${d.tunnel_status}`;
+      tb.className = "pill warn"; tb.innerHTML = `<span class="dot"></span>${escHtml(d.tunnel_status)}`;
     }
 
     const b = document.getElementById("hdrBadge");
@@ -444,6 +474,12 @@ async function refreshAll() {
       const safeId = escHtml(j.id);
       const retryBtn = (j.status === "REFUND_ERROR")
         ? ` <button class="btn danger-btn mini" onclick="retryRefund('${safeId}')">Reenviar</button>`
+        : (j.status === "PENDING_AUDIT")
+          ? ` <button class="btn secondary mini" onclick="resolveAudit('${safeId}', 'delivered')">Entregue</button>`
+            + ` <button class="btn danger-btn mini" onclick="resolveAudit('${safeId}', 'refund')">Estornar</button>`
+          : "";
+      const refundInfo = (j.status === "REFUNDED" && j.refund_amount != null)
+        ? `<br><small>devolvido ${brl(j.refund_amount)}</small>`
         : "";
       const counterCol = (j.job_type === "SCAN_PDF")
         ? "PDF Digital"
@@ -453,7 +489,7 @@ async function refreshAll() {
           <td>${escHtml(j.created_at)}</td>
           <td><strong>[${escHtml(j.job_type)}${j.color_mode === "color" ? " • COR" : ""}]</strong> ${escHtml(j.filename)}</td>
           <td>${escHtml(j.total_billable_pages)}${j.duplex ? " (D)" : ""}</td>
-          <td>${brl(j.amount)}</td>
+          <td>${brl(j.amount)}${refundInfo}</td>
           <td title="${escHtml(j.message || "")}">${escHtml(j.status)}</td>
           <td>${counterCol}${retryBtn}</td>
         </tr>`;

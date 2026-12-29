@@ -24,7 +24,7 @@ def load_font(size: int, bold: bool = False):
 
 
 def main() -> None:
-    pin = input("PIN do /admin [Enter para 1234]: ").strip() or "1234"
+    pin = input("PIN do /admin: ").strip()
     resp = requests.get(API_URL, headers={"X-Admin-Pin": pin}, timeout=10)
     if resp.status_code == 401:
         print("PIN incorreto. Rode novamente com o PIN configurado no /admin.")
@@ -33,7 +33,7 @@ def main() -> None:
     data = resp.json()
 
     client_url = data["client_url"]
-    machine_name = data.get("machine_name") or "Totem Print"
+    machine_name = data.get("machine_name") or "PrintFácil"
 
     # Canvas 800x480 (visor 7" Lexmark MX611) com margem superior para a barra da impressora
     w, h = 800, 480

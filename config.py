@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 
@@ -5,6 +6,8 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent
 LOGS_DIR = BASE_DIR / "logs"
 BACKUPS_DIR = BASE_DIR / "backups"
+# Onde fica o totem.db. No Docker aponta para o volume persistente (/app/data).
+DATA_DIR = Path(os.environ.get("TOTEM_DATA_DIR") or BASE_DIR)
 TEMP_DIR = Path(tempfile.gettempdir()) / "totem_print_jobs"
 
 # --- Servidor ---
@@ -12,6 +15,7 @@ PORT = 8080
 
 # --- Limites de upload e processamento ---
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_REQUEST_BYTES = 2 * MAX_UPLOAD_BYTES + 1024 * 1024  # RG/CNH envia 2 fotos no mesmo POST
 MAX_PDF_PAGES = 50
 MAX_PDF_PAGE_DIM_PT = 5000.0  # ~1,76 m: bloqueia PDFs-bomba gigantes
 MAX_IMAGE_PIXELS = 45_000_000  # 45 MP
@@ -28,3 +32,11 @@ CLEANUP_MIN_MINUTES = 15              # retenção mínima antes de varrer tempo
 DAILY_SUMMARY_HOUR = 19               # resumo diário automático às 19h (horário local)
 PRINTER_OFFLINE_ALERT_S = 180.0       # alerta Telegram se offline > 3 min
 LOW_SUPPLY_THRESHOLD_PCT = 15         # alerta preventivo de toner/unidade de imagem
+
+# --- Conciliação Pix (rede de segurança se o webhook falhar ou o cliente fechar o app) ---
+PIX_RECONCILE_INTERVAL_S = 10.0       # consulta pedidos aguardando pagamento
+PIX_LATE_CHECK_INTERVAL_S = 60.0      # consulta pedidos expirados recentes
+PIX_LATE_FAST_MINUTES = 40            # depois disso, passa a consultar a cada 30 min
+PIX_LATE_SLOW_INTERVAL_S = 1800.0
+PIX_LATE_WINDOW_MINUTES = 24 * 60     # por quanto tempo procurar pagamento atrasado
+MP_MIN_EXPIRATION_MINUTES = 30        # mínimo aceito pelo Mercado Pago para Pix

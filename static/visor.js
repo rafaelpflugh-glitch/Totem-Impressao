@@ -7,7 +7,11 @@ async function login() {
     method: "POST", headers: {"Content-Type": "application/json"},
     body: JSON.stringify({ pin: p }),
   });
-  if (!res.ok) { document.getElementById("loginErr").textContent = "PIN incorreto"; return; }
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    document.getElementById("loginErr").textContent = res.status === 429 ? d.detail : "PIN incorreto";
+    return;
+  }
   pin = p;
   sessionStorage.setItem("totem_admin_pin", p);
   init();
@@ -93,16 +97,40 @@ async function saveAndPreview() {
   refreshPreview();
 }
 
-function refreshPreview() {
+// O PIN vai no cabeçalho, nunca na URL (que fica em histórico e logs)
+async function fetchVisorImage(query) {
+  const res = await fetch(`/api/visor/image?${query}&t=${Date.now()}`, { headers: { "X-Admin-Pin": pin } });
+  if (!res.ok) throw new Error("Não foi possível gerar a imagem.");
+  return URL.createObjectURL(await res.blob());
+}
+
+let previewUrl = "";
+async function refreshPreview() {
   const g = document.getElementById("fGuides").checked ? "1" : "0";
-  document.getElementById("previewImg").src =
-    `/api/visor/image?fmt=png&guides=${g}&pin=${encodeURIComponent(pin)}&t=${Date.now()}`;
+  try {
+    const url = await fetchVisorImage(`fmt=png&guides=${g}`);
+    document.getElementById("previewImg").src = url;
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = url;
+  } catch (e) {
+    document.getElementById("statusMsg").textContent = e.message;
+  }
 }
 
 async function downloadImg(fmt) {
   await saveAndPreview();
-  window.location.href =
-    `/api/visor/image?fmt=${fmt}&guides=0&download=1&pin=${encodeURIComponent(pin)}&t=${Date.now()}`;
+  try {
+    const url = await fetchVisorImage(`fmt=${fmt}&guides=0&download=1`);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `tela_visor.${fmt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (e) {
+    document.getElementById("statusMsg").textContent = e.message;
+  }
 }
 
 async function pushPjl(enable) {

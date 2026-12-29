@@ -1,0 +1,388 @@
+"""Regressões de dinheiro, concorrência e segurança. Não usa impressora, banco real nem internet."""
+import io
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from fastapi.testclient import TestClient
+from PIL import Image
+from pypdf import PdfWriter
+
+import app as totem_app
+import database as db
+import pix_gateway
+import printer_io
+import security
+from services import pix_reconcile, state
+from snmp_monitor import PrinterSnapshot, read_printer_snapshot
+
+
+def pdf_bytes(pages: int = 1) -> bytes:
+    w, buf = PdfWriter(), io.BytesIO()
+    for _ in range(pages):
+        w.add_blank_page(width=595, height=842)
+    w.write(buf)
+    return buf.getvalue()
+
+
+def snap(count: int = 100, status: str = "idle", **kw) -> PrinterSnapshot:
+    return PrinterSnapshot(online=True, status=status, life_count=count, can_accept_job=True, **kw)
+
+
+class FakeGateway:
+    def __init__(self, state="pending", refund_ok=True):
+        self.state, self.refund_ok, self.refunds, self.on_charge = state, refund_ok, [], None
+
+    def create_charge(self, job_id, amount, **_kw):
+        if self.on_charge:
+            self.on_charge()
+        return pix_gateway.PixCharge(txid=f"TX{job_id}", copia_e_cola="000201PIX", mode="MERCADO_PAGO")
+
+    def check_status(self, txid):
+        return pix_gateway.PixStatus(state=self.state, e2e_id="E2E1")
+
+    def refund(self, txid, e2e_id, amount, reason):
+        self.refunds.append(amount)
+        return pix_gateway.PixRefund(success=self.refund_ok, message="detalhe interno do gateway")
+
+
+class Base(unittest.TestCase):
+    """Banco e pasta temporários; nenhum teste toca em totem.db."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.tmp = Path(self._td.name)
+        self.gw = FakeGateway()
+        for p in (
+            patch.object(db, "DB_PATH", self.tmp / "t.db"),
+            patch.object(totem_app, "TMP_DIR", self.tmp),
+            patch.object(totem_app, "get_pix_gateway", lambda _s: self.gw),
+            patch("services.watchdog.read_printer_snapshot", lambda **_k: snap()),
+            patch("pix_gateway.time.sleep"),
+            patch.dict(state.live_state, {"snapshot": snap(), "printing_busy": False}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        # Última limpeza registrada = primeira a rodar: espera estornos/impressões em segundo plano
+        before = set(threading.enumerate())
+        self.addCleanup(lambda: [t.join(5) for t in set(threading.enumerate()) - before])
+        db.init_db()
+        security.pin_guard.reset()
+        security.rate_limiter.reset()
+        state._last_pix_check.clear()
+        pix_reconcile._closed_at_bank.clear()
+        self.http = TestClient(totem_app.app)  # sem "with": não inicia watchdog nem túnel
+        self.admin = {"X-Admin-Pin": "1234"}
+
+    def job(self, jid="j1", status="AWAITING_PAYMENT", age_min=0, **kw):
+        base = dict(
+            id=jid, machine_id="m", filename="a.pdf", job_type="PDF", orig_pages=5, page_range="",
+            selected_pages=5, copies=1, duplex=False, color_mode="bw", total_billable_pages=5,
+            amount=10.0, status=status,
+        )
+        extra = {k: kw.pop(k) for k in list(kw) if k not in base}
+        db.create_job({**base, **kw})
+        db.update_job(jid, **{"pix_txid": f"TX{jid}", "pix_mode": "MERCADO_PAGO", **extra})
+        ts = (datetime.now() - timedelta(minutes=age_min)).strftime("%Y-%m-%d %H:%M:%S")
+        with db.get_conn() as c:
+            c.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (ts, jid))
+        return db.get_job(jid)
+
+    def wait(self, jid, *statuses):
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            if db.get_job(jid)["status"] in statuses:
+                return db.get_job(jid)
+            threading.Event().wait(0.02)
+        self.fail(f"{jid} ficou em {db.get_job(jid)['status']}, esperado {statuses}")
+
+
+class TestGateway(unittest.TestCase):
+    def test_mp_sends_partial_amount(self):
+        resp = MagicMock(status_code=201)
+        resp.json.return_value = {"status": "approved"}
+        with patch.object(pix_gateway.requests, "post", return_value=resp) as post:
+            out = pix_gateway.MercadoPagoPixGateway("t").refund("9", "", 4.0, "x")
+        self.assertTrue(out.success)
+        self.assertEqual(post.call_args.kwargs["json"], {"amount": 4.0})
+
+    def test_mp_rejected_refund_is_failure(self):
+        resp = MagicMock(status_code=201)
+        resp.json.return_value = {"status": "rejected"}
+        with patch.object(pix_gateway.requests, "post", return_value=resp):
+            self.assertFalse(pix_gateway.MercadoPagoPixGateway("t").refund("9", "", 4.0, "x").success)
+
+    def test_mp_charge_expires_soon_and_respects_minimum(self):
+        resp = MagicMock(status_code=201)
+        resp.json.return_value = {"id": 1, "point_of_interaction": {"transaction_data": {"qr_code": "x"}}}
+        with patch.object(pix_gateway.requests, "post", return_value=resp) as post:
+            pix_gateway.MercadoPagoPixGateway("t").create_charge("j", 1.5, "d", expire_minutes=10)
+        exp = datetime.fromisoformat(post.call_args.kwargs["json"]["date_of_expiration"])
+        minutes = (exp - datetime.now(exp.tzinfo)).total_seconds() / 60
+        self.assertTrue(30 < minutes < 32, minutes)
+
+
+class TestMoney(Base):
+    def test_configure_during_charge_cannot_change_what_was_paid(self):
+        jid = self.http.post("/api/jobs/upload", files={"file": ("a.pdf", pdf_bytes(), "application/pdf")}).json()["id"]
+        # No meio da criação da cobrança, o cliente tenta trocar para 50 cópias
+        self.gw.on_charge = lambda: totem_app.configure_job(jid, totem_app.ConfigureReq(copies=50))
+        r = self.http.post(f"/api/jobs/{jid}/pix")
+        self.assertEqual(r.status_code, 200, r.text)
+        j = db.get_job(jid)
+        self.assertEqual((j["copies"], j["amount"], j["total_billable_pages"]), (1, 1.5, 1))
+        self.assertEqual(self.http.post(f"/api/jobs/{jid}/configure", json={"copies": 50}).status_code, 404)
+
+    def test_paid_at_last_minute_prints_instead_of_expiring(self):
+        self.job(age_min=11)
+        self.gw.state = "approved"
+        with patch("services.print_worker._execute_print_job") as run:
+            pix_reconcile.reconcile_once()
+            time.sleep(0.05)
+        run.assert_called_once_with("j1")
+        self.assertEqual(db.get_job("j1")["status"], "PAID")
+
+    def test_late_payment_is_found_without_webhook_and_refunded_once(self):
+        self.job(age_min=11)
+        pix_reconcile.reconcile_once()
+        self.assertEqual(db.get_job("j1")["status"], "EXPIRED")
+        self.gw.state = "approved"
+        for _ in range(3):
+            state._last_pix_check.clear()
+            pix_reconcile.reconcile_once()
+        self.wait("j1", "REFUNDED")
+        self.assertEqual(self.gw.refunds, [10.0])
+
+    def test_mock_jobs_expire_without_calling_bank(self):
+        self.job(age_min=11, pix_txid="MOCKX", pix_mode="MOCK")
+        with patch.object(self.gw, "check_status", side_effect=AssertionError("consultou o banco")):
+            pix_reconcile.reconcile_once()
+        self.assertEqual(db.get_job("j1")["status"], "EXPIRED")
+
+    def test_partial_refund_flow_and_report(self):
+        self.job(status="PAID")
+        (self.tmp / "j1_print.pdf").write_bytes(pdf_bytes(5))
+        res = printer_io.PrintAuditResult("JAM_OR_ERROR", "atolou", 100, 103, 3)
+        with patch("services.print_worker.print_pdf_and_audit", return_value=res):
+            totem_app._execute_print_job("j1")
+        self.assertEqual(self.gw.refunds, [4.0])
+        rep = db.get_financial_report("today")["summary"]
+        self.assertEqual((rep["gross_revenue"], rep["refunded_amount"], rep["billed_pages"]), (6.0, 4.0, 3))
+        row = self.http.get("/api/partner/dashboard", headers={"X-Partner-Pin": "0000"}).json()["recent_jobs"][0]
+        self.assertEqual((row["amount"], row["pages"], row["status"]), (6.0, 3, "Estorno parcial"))
+        pub = self.http.get("/api/jobs/j1").json()
+        self.assertIn("R$ 4,00", pub["message"])
+        self.assertNotIn("gateway", pub["message"])
+
+    def test_retry_uses_same_amount_and_original_gateway(self):
+        self.job(status="REFUND_ERROR", refund_amount=4.0)
+        seen = []
+        with patch.object(totem_app, "get_pix_gateway", lambda s: seen.append(s["pix_mode"]) or self.gw):
+            r = self.http.post("/api/admin/jobs/j1/retry-refund", headers=self.admin)
+        self.assertTrue(r.json()["ok"])
+        self.assertEqual((self.gw.refunds, seen), ([4.0], ["MERCADO_PAGO"]))  # painel está em MOCK
+
+    def test_pending_audit_can_be_closed(self):
+        self.job("a", "PENDING_AUDIT")
+        self.job("b", "PENDING_AUDIT")
+        url = "/api/admin/jobs/{}/resolve-audit"
+        self.assertEqual(self.http.post(url.format("a"), json={"action": "refund"}).status_code, 401)
+        self.http.post(url.format("a"), json={"action": "refund"}, headers=self.admin)
+        self.http.post(url.format("b"), json={"action": "delivered"}, headers=self.admin)
+        self.assertEqual((db.get_job("a")["status"], db.get_job("b")["status"]), ("REFUNDED", "COMPLETED"))
+        self.assertEqual(self.gw.refunds, [10.0])
+        again = self.http.post(url.format("a"), json={"action": "refund"}, headers=self.admin)
+        self.assertEqual(again.status_code, 409)
+
+    def test_unexpected_error_goes_to_audit(self):
+        self.job(status="PAID")
+        (self.tmp / "j1_print.pdf").write_bytes(pdf_bytes())
+        with patch("services.print_worker.print_pdf_and_audit", side_effect=KeyError("boom")):
+            totem_app._execute_print_job("j1")
+        self.assertEqual(db.get_job("j1")["status"], "PENDING_AUDIT")
+        self.assertFalse(state.live_state["printing_busy"])
+
+    def test_restart_during_late_refund_returns_to_queue(self):
+        self.job(status="LATE_PAYMENT_REFUND")
+        db.recover_stuck_jobs()
+        self.assertEqual(db.get_job("j1")["status"], "REFUND_ERROR")
+
+    def test_mock_revenue_leaves_report_when_going_live(self):
+        self.job("m", "COMPLETED", pix_mode="MOCK")
+        self.job("r", "COMPLETED")
+        self.assertEqual(db.get_financial_report("today")["summary"]["gross_revenue"], 20.0)
+        db.update_settings({"pix_mode": "MERCADO_PAGO"})
+        self.assertEqual(db.get_financial_report("today")["summary"]["gross_revenue"], 10.0)
+
+    def test_pay_mock_refuses_real_charge(self):
+        self.job()
+        self.assertEqual(self.http.post("/api/jobs/j1/pay-mock").status_code, 403)
+        self.assertEqual(db.get_job("j1")["status"], "AWAITING_PAYMENT")
+
+    def test_old_database_is_migrated(self):
+        with db.get_conn() as c:
+            c.execute("ALTER TABLE jobs DROP COLUMN pix_mode")
+            c.execute("ALTER TABLE jobs DROP COLUMN refund_amount")
+            c.execute(
+                "INSERT INTO jobs (id, machine_id, created_at, updated_at, filename, job_type, orig_pages, page_range,"
+                " selected_pages, copies, duplex, total_billable_pages, amount, status, pix_txid)"
+                " VALUES ('old','m','x','x','f','PDF',1,'',1,1,0,1,1.5,'COMPLETED','MOCKOLD')"
+            )
+        db.init_db()
+        self.assertEqual(db.get_job("old")["pix_mode"], "MOCK")
+
+
+class TestPrinter(Base):
+    def _print(self, counts, send=None, **kw):
+        pdf = self.tmp / "x.pdf"
+        pdf.write_bytes(pdf_bytes())
+        seq = [snap(100)] + [snap(c, "printing") for c in counts]
+        it = iter(seq)
+        last = [seq[-1]]
+
+        def read(**_k):
+            last[0] = next(it, snap(last[0].life_count))
+            return last[0]
+
+        with patch.object(printer_io, "read_printer_snapshot", read), \
+             patch.object(printer_io, "find_ghostscript", return_value=None), \
+             patch.object(printer_io, "_send_raw_9100", side_effect=send), \
+             patch.object(printer_io, "POLL_INTERVAL_SECONDS", 0), \
+             patch.object(printer_io, "IDLE_SETTLE_SECONDS", 0), \
+             patch.object(printer_io, "FINAL_CONFIRM_DELAY_SECONDS", 0):
+            return printer_io.print_pdf_and_audit("x", str(pdf), **kw)
+
+    def test_duplex_per_sheet_counts_every_sheet(self):
+        kw = dict(expected_pages=8, duplex=True, duplex_counter_mode="per_sheet")
+        self.assertEqual(self._print([101, 102, 103, 104], **kw).status, "SUCCESS")
+        half = self._print([101, 102], **kw)
+        self.assertEqual((half.status, half.actual_delta), ("COUNTER_MISMATCH", 2))
+
+    def test_worker_and_printer_agree_on_expected_sheets(self):
+        s = {"duplex_counter_mode": "per_sheet"}
+        self.assertEqual(totem_app_expected({"selected_pages": 8, "copies": 2, "duplex": 1}, s), 8)
+        self.assertEqual(totem_app_expected({"selected_pages": 3, "copies": 1, "duplex": 1}, s), 2)
+        self.assertEqual(totem_app_expected({"selected_pages": 3, "copies": 1, "duplex": 1}, {}), 3)
+
+    def test_connection_lost_midway_refunds_only_missing(self):
+        res = self._print([101], send=printer_io.PartialSendError("caiu"), expected_pages=1, copies=2)
+        self.assertEqual((res.status, res.actual_delta), ("COUNTER_MISMATCH", 1))
+
+    def test_connection_refused_is_send_error(self):
+        with patch("printer_io.socket.create_connection", side_effect=ConnectionRefusedError()):
+            with self.assertRaises(ConnectionRefusedError):
+                printer_io._send_raw_9100("x", b"p", copies=2)
+
+    def test_malformed_snmp_is_offline_not_crash(self):
+        with patch("snmp_monitor.SimpleSNMP.get", side_effect=IndexError()):
+            self.assertFalse(read_printer_snapshot("x").online)
+
+
+class TestSecurity(Base):
+    def req(self, peer, **headers):
+        return SimpleNamespace(headers={k.replace("_", "-"): v for k, v in headers.items()}, client=SimpleNamespace(host=peer))
+
+    def test_forged_headers_do_not_change_ip(self):
+        ip = security.get_client_ip
+        self.assertEqual(ip(self.req("8.8.8.8", cf_connecting_ip="1.1.1.1", x_forwarded_for="1.1.1.1")), "8.8.8.8")
+        self.assertEqual(ip(self.req("127.0.0.1", cf_connecting_ip="1.1.1.1", x_forwarded_for="1.1.1.1, 9.9.9.9")), "9.9.9.9")
+        self.assertEqual(ip(self.req("2001:db8::1")), ip(self.req("2001:db8::ffff")))
+
+    def test_lockout_survives_header_rotation(self):
+        codes = [
+            self.http.post("/api/admin/login", json={"pin": "9999"}, headers={"CF-Connecting-IP": f"1.1.1.{i}"}).status_code
+            for i in range(7)
+        ]
+        self.assertEqual(codes, [401] * 5 + [429] * 2)
+
+    def test_non_ascii_pin_is_refused_not_500(self):
+        self.assertEqual(self.http.post("/api/admin/login", json={"pin": "ção1"}).status_code, 401)
+
+    def test_real_pix_requires_strong_pins(self):
+        post = lambda body: self.http.post("/api/admin/settings", json=body, headers=self.admin).status_code
+        self.assertEqual(post({"pix_mode": "MERCADO_PAGO"}), 400)
+        self.assertEqual(db.get_setting("pix_mode"), "MOCK")
+        self.assertEqual(post({"pix_mode": "MERCADO_PAGO", "admin_pin": "abc12345", "partner_pin": "7391"}), 200)
+
+    def test_secrets_are_masked_and_preserved(self):
+        db.update_settings({"mp_access_token": "SEGREDO"})
+        s = self.http.get("/api/admin/settings", headers=self.admin).json()
+        self.assertNotIn("SEGREDO", str(s))
+        self.assertNotIn("presence_secret", s)
+        r = self.http.post("/api/admin/settings", json={**s, "admin_pin": ""}, headers=self.admin)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((db.get_setting("mp_access_token"), db.get_setting("admin_pin")), ("SEGREDO", "1234"))
+
+    def test_saving_settings_keeps_running_maintenance(self):
+        self.http.post("/api/admin/maintenance", json={"enable": True}, headers=self.admin)
+        self.http.post("/api/admin/settings", json={"maintenance_mode": "1", "price_first_page": "2"}, headers=self.admin)
+        self.assertIsNotNone(db.get_active_maintenance())
+
+    def test_public_job_hides_internal_fields(self):
+        self.job(pix_e2e_id="E2E", pix_code="000201PIX", message="detalhe")
+        out = self.http.get("/api/jobs/j1").json()
+        for k in ("pix_txid", "pix_e2e_id", "count_before", "download_token"):
+            self.assertNotIn(k, out)
+        self.assertIn("<svg", out["pix_qr_svg"])
+
+    def test_scanner_presence_code_cannot_be_bypassed(self):
+        db.update_settings({"require_scan_presence_code": "1"})
+        jid = self.http.post("/api/jobs/upload", files={"file": ("a.pdf", pdf_bytes(), "application/pdf")}).json()["id"]
+        with patch("scanner_io.scan_from_escl") as scan:
+            r = self.http.post("/api/jobs/scan", json={"job_id": jid})
+        self.assertEqual(r.status_code, 404)
+        scan.assert_not_called()
+
+    def test_oversized_body_is_cut(self):
+        def chunks():
+            for _ in range(45):
+                yield b"x" * (1024 * 1024)
+        r = self.http.post("/api/webhooks/inter", content=chunks())
+        self.assertIn(r.status_code, (200, 413))
+        r = self.http.post("/api/jobs/upload", content=chunks(), headers={"Content-Type": "multipart/form-data; boundary=x"})
+        self.assertIn(r.status_code, (400, 413))
+        r = self.http.post("/api/jobs/upload", content=b"x", headers={"Content-Length": "99999999"})
+        self.assertEqual(r.status_code, 413)
+
+    def test_security_headers_and_no_docs(self):
+        r = self.http.get("/")
+        self.assertEqual(r.headers["x-frame-options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
+        for path in ("/docs", "/openapi.json"):
+            self.assertEqual(self.http.get(path).status_code, 404)
+
+    def test_csv_formula_injection(self):
+        self.job(status="COMPLETED", filename="=HYPERLINK(1)")
+        text = self.http.get("/api/admin/export-csv", headers=self.admin).content.decode("utf-8-sig")
+        self.assertIn(";'=HYPERLINK(1);", text)
+
+    def test_public_errors_do_not_leak_details(self):
+        offline = PrinterSnapshot(online=False, block_reason="Sem resposta SNMP: 192.168.14.134")
+        with patch.dict(state.live_state, {"snapshot": offline}):
+            self.assertNotIn("SNMP", self.http.get("/api/public/status").json()["reason"])
+
+    def test_visor_rejects_bad_numbers_and_pin_in_url(self):
+        r = self.http.post("/api/visor/config", json={"width": "abc"}, headers=self.admin)
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(self.http.get("/api/visor/image?pin=1234").status_code, 401)
+
+    def test_photo_upload_still_works(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (1200, 900), (10, 90, 200)).save(buf, "JPEG")
+        r = self.http.post("/api/jobs/upload", files={"file": ("f.jpg", buf.getvalue(), "image/jpeg")})
+        self.assertEqual((r.status_code, r.json()["job_type"]), (200, "IMAGE"))
+
+
+def totem_app_expected(job, settings):
+    from services.print_worker import expected_counter_delta
+    return expected_counter_delta(job, settings)
+
+
+if __name__ == "__main__":
+    unittest.main()

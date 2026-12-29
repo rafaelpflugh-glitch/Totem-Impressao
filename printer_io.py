@@ -114,12 +114,23 @@ def _convert_pdf_to_ps(pdf_path: Path, dst_ps: Path, color_mode: str = "bw") -> 
         raise RuntimeError(f"Ghostscript falhou ao gerar PostScript: {err[:220]}")
 
 
+class PartialSendError(RuntimeError):
+    """A conexão caiu depois que parte do trabalho já tinha ido para a impressora."""
+
+
 def _send_raw_9100(ip: str, payload: bytes, copies: int = 1, timeout: float = 45.0) -> None:
     total = max(1, int(copies))
     for idx in range(total):
-        with socket.create_connection((ip, 9100), timeout=timeout) as sock:
-            sock.settimeout(timeout)
-            sock.sendall(payload)
+        connected = False
+        try:
+            with socket.create_connection((ip, 9100), timeout=timeout) as sock:
+                connected = True
+                sock.settimeout(timeout)
+                sock.sendall(payload)
+        except OSError as exc:
+            if connected or idx > 0:
+                raise PartialSendError(f"cópia {idx + 1} de {total}: {exc}") from exc
+            raise
         if idx + 1 < total:
             time.sleep(0.4)
 
@@ -235,7 +246,7 @@ def print_pdf_and_audit(
     _emit_progress("Preparando e enviando arquivo para a impressora...")
     try:
         if find_ghostscript():
-            fd, ps_name = tempfile.mkstemp(prefix=f"totem_{job_id}_", suffix=".ps")
+            fd, ps_name = tempfile.mkstemp(prefix=f"totem_{job_id}_", suffix=".ps", dir=src_pdf.parent)
             os.close(fd)
             tmp_ps = Path(ps_name)
             _convert_pdf_to_ps(src_pdf, tmp_ps, color_mode=norm_color)
@@ -257,6 +268,9 @@ def print_pdf_and_audit(
                 color_mode=norm_color,
             )
             _send_raw_9100(ip, payload, copies=copies)
+    except PartialSendError as exc:
+        # Folhas ainda podem sair: segue para a auditoria e estorna só o que o contador não registrar
+        logger.warning("job=%s envio interrompido, auditando pelo contador: %s", job_id, exc)
     except Exception as exc:
         logger.error("job=%s falha envio (%s): %s", job_id, mode_used, exc)
         return PrintAuditResult(

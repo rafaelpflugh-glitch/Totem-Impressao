@@ -1,5 +1,7 @@
 import hashlib
 import hmac
+import ipaddress
+import os
 import secrets
 import threading
 import time
@@ -9,15 +11,54 @@ from typing import Deque, Dict, Tuple
 from fastapi import HTTPException, Request
 
 
+_TRUSTED_PROXIES = {
+    p.strip() for p in os.environ.get("TRUSTED_PROXIES", "").split(",") if p.strip()
+}
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    """Só o túnel local (Tailscale/cloudflared nesta máquina) ou IPs de TRUSTED_PROXIES."""
+    if host in _TRUSTED_PROXIES:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _normalize_ip(raw: str) -> str:
+    try:
+        ip = ipaddress.ip_address(raw.strip())
+    except ValueError:
+        return ""
+    if ip.version == 6:
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        # Um cliente IPv6 controla o /64 inteiro: agrupa para não burlar os limites
+        return str(ipaddress.ip_network((ip, 64), strict=False))
+    return str(ip)
+
+
 def get_client_ip(request: Request) -> str:
-    """Extrai o IP real do cliente considerando Tailscale Funnel / Cloudflare / proxy."""
-    for hdr in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip"):
-        val = (request.headers.get(hdr) or "").strip()
-        if val:
-            return val.split(",")[0].strip()[:64]
-    if request.client and request.client.host:
-        return str(request.client.host)[:64]
-    return "unknown"
+    """IP real do cliente, sem confiar em cabeçalhos que o próprio visitante pode forjar.
+
+    X-Forwarded-For só vale se a conexão veio de um proxy confiável, e apenas o último
+    endereço (o que o proxy escreveu). Os anteriores são texto livre do visitante.
+    """
+    peer = str(request.client.host) if request.client and request.client.host else ""
+    if _is_trusted_proxy(peer):
+        last = (request.headers.get("x-forwarded-for") or "").split(",")[-1]
+        real = _normalize_ip(last)
+        if real:
+            return real
+    return _normalize_ip(peer) or peer[:64] or "unknown"
+
+
+def pins_match(provided: str | None, expected: str) -> bool:
+    """Comparação em tempo constante que aceita qualquer texto (sem erro com acentos)."""
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 class RateLimiter:
@@ -39,6 +80,9 @@ class RateLimiter:
         cutoff = now - window_seconds
         key = (bucket, client_ip)
         with self._lock:
+            if len(self._hits) > 5000:
+                # Descarta quem está parado há mais de 1 h (evita crescer sem limite)
+                self._hits = {k: v for k, v in self._hits.items() if v and v[-1] > now - 3600}
             q = self._hits.get(key)
             if q is None:
                 q = deque()
@@ -82,6 +126,9 @@ class PinGuard:
         cutoff = now - self.lockout_seconds
         key = (scope, client_ip)
         with self._lock:
+            if len(self._fails) > 5000:
+                self._fails = {k: v for k, v in self._fails.items() if v and v[-1] > cutoff}
+                self._locked_until = {k: t for k, t in self._locked_until.items() if t > now}
             q = self._fails.get(key)
             if q is None:
                 q = deque()
@@ -148,7 +195,7 @@ def new_download_token() -> str:
 def verify_download_token(expected: str, provided: str) -> bool:
     if not expected or not provided:
         return False
-    return hmac.compare_digest(expected, provided)
+    return hmac.compare_digest(expected.encode("utf-8"), provided.encode("utf-8"))
 
 
 rate_limiter = RateLimiter()

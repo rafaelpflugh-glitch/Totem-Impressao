@@ -1,11 +1,14 @@
 import os
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, Tuple
 
 import requests
 
 import database as db
+from logger import get_logger
+
+logger = get_logger(__name__)
 
 _cooldown_lock = threading.Lock()
 _last_sent: Dict[str, float] = {}
@@ -30,7 +33,8 @@ def _post_telegram(token: str, chat_id: str, text: str) -> Tuple[bool, str]:
             return True, "Alerta Telegram enviado com sucesso."
         return False, f"Telegram recusou ({resp.status_code}): {resp.text[:160]}"
     except Exception as exc:
-        return False, f"Falha ao contatar Telegram: {exc}"
+        # A URL da exceção contém o token do bot
+        return False, f"Falha ao contatar Telegram: {str(exc).replace(token, '***')}"
 
 
 def send_alert_sync(title: str, details: str) -> Tuple[bool, str]:
@@ -38,8 +42,8 @@ def send_alert_sync(title: str, details: str) -> Tuple[bool, str]:
     token, chat_id = _get_telegram_creds()
     if not token or not chat_id:
         return False, "Configure o Bot Token e o Chat ID do Telegram antes de testar."
-    machine = db.get_setting("machine_name", "Totem Print")
-    msg = f"[Totem Print • {machine}]\n{title}\n{details}"
+    machine = db.get_setting("machine_name", "PrintFácil")
+    msg = f"[PrintFácil • {machine}]\n{title}\n{details}"
     return _post_telegram(token, chat_id, msg)
 
 
@@ -63,11 +67,13 @@ def send_alert(
                 return False
         _last_sent[event_key] = now
 
-    machine = db.get_setting("machine_name", "Totem Print")
-    msg = f"[Totem Print • {machine}]\n{title}\n{details}"
+    machine = db.get_setting("machine_name", "PrintFácil")
+    msg = f"[PrintFácil • {machine}]\n{title}\n{details}"
 
     def _worker() -> None:
-        _post_telegram(token, chat_id, msg)
+        ok, info = _post_telegram(token, chat_id, msg)
+        if not ok:
+            logger.warning("Alerta %s não entregue: %s", event_key, info)
 
     threading.Thread(target=_worker, daemon=True).start()
     return True

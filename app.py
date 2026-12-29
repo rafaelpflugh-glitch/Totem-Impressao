@@ -8,12 +8,14 @@ from fastapi.staticfiles import StaticFiles
 
 import database as db
 from logger import get_logger
+from middleware import BodyLimitMiddleware, SecurityHeadersMiddleware
 from pix_gateway import get_pix_gateway, refund_with_retry
 from routers import admin as admin_router
 from routers import public as public_router
 from routers import webhooks as webhooks_router
 from routers.admin import (
     MaintenanceReq,
+    ResolveAuditReq,
     PinLoginReq,
     ProbePrinterReq,
     admin_dashboard,
@@ -24,6 +26,7 @@ from routers.admin import (
     admin_print_test_page,
     admin_probe_printer,
     admin_qr_poster,
+    admin_resolve_audit,
     admin_retry_refund,
     admin_save_settings,
     admin_test_telegram,
@@ -54,6 +57,7 @@ from routers.public import (
 from routers.webhooks import inter_webhook, mercadopago_webhook, pay_mock
 from services import state as st
 from services.maintenance import _cleanup_expired_files, cleanup_job_files, run_startup_recovery
+from services.pix_reconcile import reconcile_loop, reconcile_once
 from services.print_worker import (
     _execute_print_job,
     _handle_late_expired_payment,
@@ -95,8 +99,9 @@ logger = get_logger("app")
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     run_startup_recovery()
-    logger.info("Totem Print iniciado (lifespan startup OK).")
+    logger.info("PrintFácil iniciado (lifespan startup OK).")
     threading.Thread(target=snmp_watchdog_loop, daemon=True).start()
+    threading.Thread(target=reconcile_loop, daemon=True).start()
 
     if not db.get_setting("public_base_url", "").strip():
         st.tunnel_mgr = QuickTunnelManager(
@@ -111,7 +116,10 @@ async def lifespan(_app: FastAPI):
             st.tunnel_mgr.stop()
 
 
-app = FastAPI(title="Totem Print MVP - Técnico & Parceiro", lifespan=lifespan)
+# Sem /docs e /openapi.json: não há por que publicar o mapa das rotas de /admin
+app = FastAPI(title="PrintFácil", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodyLimitMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 if (BASE_DIR / "static").is_dir():
     app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
@@ -123,8 +131,8 @@ app.include_router(webhooks_router.router)
 
 if __name__ == "__main__":
     url = f"http://127.0.0.1:{PORT}/admin"
-    logger.info("Totem Print MVP iniciando...")
-    logger.info("Painel Técnico  : %s  (PIN inicial: 1234)", url)
-    logger.info("Portal da Loja  : http://127.0.0.1:%s/parceiro  (PIN inicial: 0000)", PORT)
+    logger.info("PrintFácil iniciando...")
+    logger.info("Painel Técnico  : %s", url)
+    logger.info("Portal da Loja  : http://127.0.0.1:%s/parceiro", PORT)
     threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")

@@ -5,6 +5,10 @@ services:
     restart: unless-stopped
     environment:
       - TZ=America/Sao_Paulo
+      # IP de onde chega o tunel/proxy reverso (na rede bridge, o gateway do Docker).
+      # Sem isto, todos os clientes contam como um IP so nos limites de tentativas.
+      # Nunca use "*": qualquer visitante poderia forjar o proprio IP.
+      # - TRUSTED_PROXIES=172.18.0.1
     # -------------------------------------------------------------------------
     # Rede / VPN WireGuard (MikroTik -> impressoras Lexmark em sub-redes remotas)
     # -------------------------------------------------------------------------
@@ -23,9 +27,13 @@ services:
     #   sub-rede Docker saindo pela interface `wg0` faca MASQUERADE (ou que o
     #   MikroTik possua rota de retorno para a sub-rede bridge do Docker).
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"  # so o tunel/proxy do host acessa; nao expor direto na internet
     volumes:
+      # O container roda com UID 1000. Antes do primeiro start, no host:
+      #   mkdir -p data logs backups certs && sudo chown -R 1000:1000 data logs backups certs
       # Banco SQLite (totem.db), logs operacionais e backups persistentes
       - ./data:/app/data
       - ./logs:/app/logs
       - ./backups:/app/backups
+      # Certificados mTLS do Banco Inter (somente leitura)
+      - ./certs:/app/certs:ro

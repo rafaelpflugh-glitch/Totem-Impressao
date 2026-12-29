@@ -16,7 +16,11 @@ async function doLogin() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ pin }),
   });
-  if (!res.ok) { err.textContent = "PIN incorreto."; return; }
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    err.textContent = res.status === 429 ? d.detail : "PIN incorreto.";
+    return;
+  }
   partnerPin = pin;
   sessionStorage.setItem("totem_partner_pin", pin);
   showApp();

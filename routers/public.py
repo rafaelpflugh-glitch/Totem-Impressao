@@ -1,8 +1,8 @@
-import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
@@ -12,13 +12,13 @@ import pdf_tools
 import scanner_io
 import security
 import ui
-from config import MAX_UPLOAD_BYTES
+from config import MAX_PDF_PAGES, MAX_UPLOAD_BYTES
 from logger import get_logger
 from pix_gateway import get_pix_gateway
 from services.maintenance import cleanup_job_files
-from services.print_worker import _trigger_print_if_unclaimed, pix_create_lock, print_lock
+from services.pix_reconcile import check_payment
+from services.print_worker import pix_create_lock, print_lock
 from services.state import (
-    _last_pix_check,
     _render_pwa_icon_png,
     build_qr_svg,
     calc_price,
@@ -26,6 +26,7 @@ from services.state import (
     get_tmp_dir,
     is_maintenance_active,
     live_state,
+    public_block_reason,
     resolve_runtime,
     scan_lock,
 )
@@ -53,6 +54,83 @@ class ConfigureReq(BaseModel):
     color_mode: Optional[str] = None
 
 
+# Só isto vai para o celular: txid, e2e, contadores e mensagens técnicas ficam no /admin
+_PUBLIC_JOB_FIELDS = (
+    "id", "filename", "job_type", "orig_pages", "page_range", "selected_pages", "copies",
+    "duplex", "color_mode", "total_billable_pages", "amount", "status", "message", "pix_code",
+)
+
+
+def public_job_view(job: Dict[str, Any]) -> Dict[str, Any]:
+    out = {k: job.get(k) for k in _PUBLIC_JOB_FIELDS}
+    status = job["status"]
+    if status == "COMPLETED" and job["job_type"] == "SCAN_PDF":
+        out["download_token"] = job.get("download_token") or ""
+    if status == "AWAITING_PAYMENT":
+        out["pix_mode"] = (job.get("pix_mode") or db.get_setting("pix_mode", "MOCK")).upper()
+        if job.get("pix_code"):
+            out["pix_qr_svg"] = build_qr_svg(job["pix_code"], px=180)
+    elif status == "REFUNDED":
+        back = job.get("refund_amount")
+        back = float(job["amount"]) if back is None else float(back)
+        value = f"R$ {back:.2f}".replace(".", ",")
+        if back < float(job["amount"]):
+            out["message"] = f"Nem todas as folhas saíram. Devolvemos {value} pelas que faltaram, no mesmo Pix."
+        else:
+            out["message"] = f"Não foi possível concluir o pedido. Devolvemos {value} no mesmo Pix."
+    elif status not in ("PRINTING", "DRAFT"):
+        out["message"] = ""
+    return out
+
+
+async def _read_limited(file: UploadFile) -> bytes:
+    """Lê no máximo o limite + 1 byte: arquivo gigante não chega a ocupar a memória."""
+    return await file.read(MAX_UPLOAD_BYTES + 1)
+
+
+def _create_upload_job(raw: bytes, fname: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    """Valida, converte para A4 e grava o rascunho. Usado pelo upload e pelo compartilhar do PWA."""
+    job_id = uuid.uuid4().hex[:12]
+    orig_pdf = get_tmp_dir() / f"{job_id}_orig.pdf"
+    supports_color = db.get_setting("printer_supports_color", "0") == "1"
+    default_color = "color" if supports_color else "bw"
+    low_res_warning: Optional[str] = None
+    try:
+        pdf_tools.validate_upload_filename(fname)
+        if raw.lstrip()[:5] == b"%PDF-" or fname.lower().endswith(".pdf"):
+            orig_pdf.write_bytes(raw)
+            total_pages = pdf_tools.count_pdf_pages(orig_pdf)
+            job_type = "PDF"
+        else:
+            _, _, low_res_warning = pdf_tools.inspect_image_resolution(raw)
+            total_pages = pdf_tools.image_to_a4_pdf(
+                raw, orig_pdf, color_mode="color" if supports_color else "gray"
+            )
+            job_type = "IMAGE"
+    except Exception:
+        cleanup_job_files(job_id)
+        raise
+
+    db.create_job(
+        {
+            "id": job_id,
+            "machine_id": db.get_setting("machine_id", "tabacaria_01"),
+            "filename": fname[:80],
+            "job_type": job_type,
+            "orig_pages": total_pages,
+            "page_range": "",
+            "selected_pages": total_pages,
+            "copies": 1,
+            "duplex": False,
+            "color_mode": default_color,
+            "total_billable_pages": total_pages,
+            "amount": calc_price(total_pages, job_type, default_color),
+            "status": "DRAFT",
+        }
+    )
+    return db.get_job(job_id), low_res_warning  # type: ignore
+
+
 # --- Páginas Públicas e PWA ---
 @router.get("/", response_class=HTMLResponse)
 @router.get("/p/{machine_id}", response_class=HTMLResponse)
@@ -74,9 +152,9 @@ def partner_manifest() -> JSONResponse:
 def client_manifest(machine_id: str = Query(default="")) -> JSONResponse:
     s = db.get_settings()
     data = dict(CLIENT_MANIFEST_JSON)
-    m_name = (s.get("machine_name") or "Totem Print").strip()
+    m_name = (s.get("machine_name") or "PrintFácil").strip()
     data["name"] = f"{m_name} — Impressão Expressa"
-    data["short_name"] = m_name[:12] if len(m_name) <= 12 else "Totem Print"
+    data["short_name"] = m_name[:12] if len(m_name) <= 12 else "PrintFácil"
     if machine_id:
         data["start_url"] = f"/p/{machine_id}"
     return JSONResponse(data, media_type="application/manifest+json")
@@ -144,48 +222,17 @@ async def pwa_share_target(
         return RedirectResponse(url="/?share_err=rate", status_code=303)
     if not file:
         return RedirectResponse(url="/?share_err=empty", status_code=303)
-    raw = await file.read()
+    raw = await _read_limited(file)
     if not raw or len(raw) > MAX_UPLOAD_BYTES:
         return RedirectResponse(url="/?share_err=size", status_code=303)
 
-    job_id = uuid.uuid4().hex[:12]
-    orig_pdf = get_tmp_dir() / f"{job_id}_orig.pdf"
     fname = (file.filename or "arquivo_compartilhado").strip()
-    supports_color = db.get_setting("printer_supports_color", "0") == "1"
-    default_color = "color" if supports_color else "bw"
-
     try:
-        pdf_tools.validate_upload_filename(fname)
-        if raw.lstrip().startswith(b"%PDF-") or fname.lower().endswith(".pdf"):
-            orig_pdf.write_bytes(raw)
-            total_pages = pdf_tools.count_pdf_pages(orig_pdf)
-            job_type = "PDF"
-        else:
-            total_pages = pdf_tools.image_to_a4_pdf(
-                raw, orig_pdf, color_mode="color" if supports_color else "gray"
-            )
-            job_type = "IMAGE"
-    except Exception:
-        cleanup_job_files(job_id)
+        job, _ = await run_in_threadpool(_create_upload_job, raw, fname)
+    except Exception as exc:
+        logger.warning("Compartilhamento recusado: %s", exc)
         return RedirectResponse(url="/?share_err=invalid", status_code=303)
-
-    job = {
-        "id": job_id,
-        "machine_id": db.get_setting("machine_id", "tabacaria_01"),
-        "filename": fname[:80],
-        "job_type": job_type,
-        "orig_pages": total_pages,
-        "page_range": "",
-        "selected_pages": total_pages,
-        "copies": 1,
-        "duplex": False,
-        "color_mode": default_color,
-        "total_billable_pages": total_pages,
-        "amount": calc_price(total_pages, job_type, default_color),
-        "status": "DRAFT",
-    }
-    db.create_job(job)
-    return RedirectResponse(url=f"/?job={job_id}&shared=1", status_code=303)
+    return RedirectResponse(url=f"/?job={job['id']}&shared=1", status_code=303)
 
 
 @router.get("/health")
@@ -210,7 +257,7 @@ def public_status() -> Dict[str, Any]:
     elif live_state["printing_busy"] or print_lock.locked():
         available, reason = False, "Outra impressão está saindo agora. Aguarde alguns segundos e atualize."
     elif not snap.can_accept_job:
-        available, reason = False, f"Impressora indisponível ({snap.block_reason})."
+        available, reason = False, public_block_reason(snap)
     else:
         available, reason = True, "Pronta"
 
@@ -245,56 +292,23 @@ async def upload_file(request: Request, file: UploadFile = File(...)) -> Dict[st
         window_seconds=300.0,
         message="Muitos envios em sequência. Aguarde 1 minuto e tente novamente.",
     )
-    raw = await file.read()
+    raw = await _read_limited(file)
     if not raw:
         raise HTTPException(400, "Arquivo vazio.")
     if len(raw) > MAX_UPLOAD_BYTES:
         mb = MAX_UPLOAD_BYTES // (1024 * 1024)
         raise HTTPException(400, f"Arquivo muito grande (máximo {mb} MB).")
 
-    job_id = uuid.uuid4().hex[:12]
-    orig_pdf = get_tmp_dir() / f"{job_id}_orig.pdf"
     fname = (file.filename or "documento").strip()
-    supports_color = db.get_setting("printer_supports_color", "0") == "1"
-    default_color = "color" if supports_color else "bw"
-    low_res_warning: Optional[str] = None
-
     try:
-        pdf_tools.validate_upload_filename(fname)
-        if raw.lstrip().startswith(b"%PDF-") or fname.lower().endswith(".pdf"):
-            orig_pdf.write_bytes(raw)
-            total_pages = pdf_tools.count_pdf_pages(orig_pdf)
-            job_type = "PDF"
-        else:
-            _, _, low_res_warning = pdf_tools.inspect_image_resolution(raw)
-            total_pages = pdf_tools.image_to_a4_pdf(
-                raw, orig_pdf, color_mode="color" if supports_color else "gray"
-            )
-            job_type = "IMAGE"
+        # Em outra thread: converter uma foto grande não pode travar os outros clientes
+        job, low_res_warning = await run_in_threadpool(_create_upload_job, raw, fname)
     except ValueError as exc:
-        cleanup_job_files(job_id)
         raise HTTPException(400, str(exc))
-    except Exception as exc:
-        cleanup_job_files(job_id)
-        raise HTTPException(400, f"Não foi possível processar o arquivo: {exc}")
-
-    job = {
-        "id": job_id,
-        "machine_id": db.get_setting("machine_id", "tabacaria_01"),
-        "filename": fname[:80],
-        "job_type": job_type,
-        "orig_pages": total_pages,
-        "page_range": "",
-        "selected_pages": total_pages,
-        "copies": 1,
-        "duplex": False,
-        "color_mode": default_color,
-        "total_billable_pages": total_pages,
-        "amount": calc_price(total_pages, job_type, default_color),
-        "status": "DRAFT",
-    }
-    db.create_job(job)
-    out = db.get_job(job_id)  # type: ignore
+    except Exception:
+        logger.exception("Falha ao processar upload")
+        raise HTTPException(400, "Não foi possível ler este arquivo. Tente enviar em PDF ou foto.")
+    out = public_job_view(job)
     out["low_res"] = bool(low_res_warning)
     if low_res_warning:
         out["low_res_warning"] = low_res_warning
@@ -316,8 +330,8 @@ async def upload_id(
         window_seconds=300.0,
         message="Muitos envios em sequência. Aguarde 1 minuto e tente novamente.",
     )
-    b1 = await front.read()
-    b2 = await back.read()
+    b1 = await _read_limited(front)
+    b2 = await _read_limited(back)
     if not b1 or not b2:
         raise HTTPException(400, "Envie as duas fotos (frente e verso).")
     if len(b1) > MAX_UPLOAD_BYTES or len(b2) > MAX_UPLOAD_BYTES:
@@ -329,16 +343,24 @@ async def upload_id(
     supports_color = db.get_setting("printer_supports_color", "0") == "1"
     default_color = "color" if supports_color else "bw"
     low_res_warning: Optional[str] = None
-    try:
+
+    def _build() -> Optional[str]:
         _, _, w1 = pdf_tools.inspect_image_resolution(b1)
         _, _, w2 = pdf_tools.inspect_image_resolution(b2)
-        low_res_warning = w1 or w2
         pdf_tools.id_front_back_to_a4_pdf(
             b1, b2, orig_pdf, color_mode="color" if supports_color else "gray"
         )
-    except Exception as exc:
+        return w1 or w2
+
+    try:
+        low_res_warning = await run_in_threadpool(_build)
+    except ValueError as exc:
         cleanup_job_files(job_id)
-        raise HTTPException(400, f"Erro ao montar frente e verso: {exc}")
+        raise HTTPException(400, str(exc))
+    except Exception:
+        cleanup_job_files(job_id)
+        logger.exception("Falha ao montar frente e verso")
+        raise HTTPException(400, "Não foi possível ler as fotos. Tente fotografar novamente.")
 
     job = {
         "id": job_id,
@@ -356,7 +378,7 @@ async def upload_id(
         "status": "DRAFT",
     }
     db.create_job(job)
-    out = db.get_job(job_id)  # type: ignore
+    out = public_job_view(db.get_job(job_id))  # type: ignore
     out["low_res"] = bool(low_res_warning)
     if low_res_warning:
         out["low_res_warning"] = low_res_warning
@@ -392,6 +414,20 @@ def scan_document(req: ScanReq, request: Request) -> Dict[str, Any]:
                 "Código de presença inválido. Digite o código de 4 dígitos exibido na tela do totem.",
             )
 
+    if req.job_id:
+        # Só continua sessão aberta pelo próprio scanner. Sem isto, um PDF enviado de longe
+        # serviria de atalho para acionar o scanner sem o código de presença.
+        previous = db.get_job(req.job_id)
+        if (
+            not previous
+            or previous["status"] != "DRAFT"
+            or previous["job_type"] not in ("XEROX", "SCAN_PDF")
+            or not (get_tmp_dir() / f"{previous['id']}_orig.pdf").exists()
+        ):
+            raise HTTPException(404, "Sessão de scanner expirada. Recomece.")
+        if int(previous["orig_pages"]) >= MAX_PDF_PAGES:
+            raise HTTPException(400, f"Limite de {MAX_PDF_PAGES} páginas por pedido atingido.")
+
     if not scan_lock.acquire(blocking=False):
         raise HTTPException(503, "Scanner em uso por outro cliente. Aguarde alguns segundos.")
 
@@ -420,8 +456,9 @@ def scan_document(req: ScanReq, request: Request) -> Dict[str, Any]:
                     cooldown_seconds=900,
                 )
             raise HTTPException(exc.status_code, str(exc))
-        except Exception as exc:
-            raise HTTPException(502, str(exc))
+        except Exception:
+            logger.exception("Falha inesperada no scanner")
+            raise HTTPException(502, "Não foi possível digitalizar agora. Tente novamente.")
 
         tmp_dir = get_tmp_dir()
         if req.job_id:
@@ -437,14 +474,17 @@ def scan_document(req: ScanReq, request: Request) -> Dict[str, Any]:
                 enhance_bw=(existing["job_type"] == "XEROX" and ex_color != "color"),
                 dpi=300.0,
             )
-            db.update_job(
+            saved = db.update_job_if_status(
                 existing["id"],
+                "DRAFT",
                 orig_pages=total_pages,
                 selected_pages=total_pages,
                 total_billable_pages=total_pages,
                 amount=calc_price(total_pages, existing["job_type"], ex_color),
             )
-            return db.get_job(existing["id"])  # type: ignore
+            if not saved:
+                raise HTTPException(409, "Este pedido já foi para o pagamento.")
+            return public_job_view(db.get_job(existing["id"]))  # type: ignore
 
         job_id = uuid.uuid4().hex[:12]
         orig_pdf = tmp_dir / f"{job_id}_orig.pdf"
@@ -476,7 +516,7 @@ def scan_document(req: ScanReq, request: Request) -> Dict[str, Any]:
         except Exception:
             cleanup_job_files(job_id)
             raise
-        return db.get_job(job_id)  # type: ignore
+        return public_job_view(db.get_job(job_id))  # type: ignore
     finally:
         scan_lock.release()
 
@@ -501,9 +541,10 @@ def configure_job(job_id: str, req: ConfigureReq) -> Dict[str, Any]:
     requested_color = (req.color_mode or job.get("color_mode") or "bw").lower()
     color_mode = "color" if (supports_color and requested_color == "color" and job["job_type"] != "SCAN_PDF") else "bw"
 
-    db.update_job(
+    saved = db.update_job_if_status(
         job_id,
-        page_range=req.page_range.strip(),
+        "DRAFT",
+        page_range=req.page_range.strip()[:200],
         selected_pages=selected_pages,
         copies=copies,
         duplex=1 if duplex else 0,
@@ -511,7 +552,9 @@ def configure_job(job_id: str, req: ConfigureReq) -> Dict[str, Any]:
         total_billable_pages=total_billable,
         amount=calc_price(total_billable, job["job_type"], color_mode),
     )
-    return db.get_job(job_id)  # type: ignore
+    if not saved:
+        raise HTTPException(409, "Este pedido já foi para o pagamento e não pode mais ser alterado.")
+    return public_job_view(db.get_job(job_id))  # type: ignore
 
 
 @router.post("/api/jobs/{job_id}/pix")
@@ -530,10 +573,7 @@ def create_pix_for_job(job_id: str, request: Request) -> Dict[str, Any]:
 
         s = db.get_settings()
         if job["status"] == "AWAITING_PAYMENT" and job.get("pix_code"):
-            out = dict(job)
-            out["pix_mode"] = s.get("pix_mode", "MOCK").upper()
-            out["pix_qr_svg"] = build_qr_svg(job["pix_code"], px=180)
-            return out
+            return public_job_view(job)
 
         if job["status"] != "DRAFT":
             raise HTTPException(409, f"Este pedido não pode gerar Pix (status atual: {job['status']}).")
@@ -546,7 +586,7 @@ def create_pix_for_job(job_id: str, request: Request) -> Dict[str, Any]:
                 raise HTTPException(503, "Máquina imprimindo outro pedido. Tente em alguns segundos.")
             snap = _refresh_snapshot()
             if not snap.can_accept_job:
-                raise HTTPException(503, f"Impressora bloqueada antes do Pix: {snap.block_reason}")
+                raise HTTPException(503, public_block_reason(snap))
 
         tmp_dir = get_tmp_dir()
         orig_pdf = tmp_dir / f"{job_id}_orig.pdf"
@@ -559,7 +599,8 @@ def create_pix_for_job(job_id: str, request: Request) -> Dict[str, Any]:
             pdf_tools.slice_pdf(orig_pdf, print_pdf, indices)
         except Exception as exc:
             print_pdf.unlink(missing_ok=True)
-            raise HTTPException(400, f"Erro ao preparar páginas: {exc}")
+            logger.error("job=%s falha ao preparar páginas: %s", job_id, exc)
+            raise HTTPException(400, "Não foi possível preparar as páginas. Envie o arquivo novamente.")
 
         base_url = get_effective_base_url(s)
         webhook_url = f"{base_url}/api/webhooks/mercadopago" if base_url.startswith("https://") else None
@@ -571,23 +612,35 @@ def create_pix_for_job(job_id: str, request: Request) -> Dict[str, Any]:
                 amount=float(job["amount"]),
                 description=f"{job['job_type']} {job['total_billable_pages']} pag - {s['machine_name']}",
                 webhook_url=webhook_url,
+                expire_minutes=int(s.get("pix_expire_minutes", "10") or 10),
             )
         except Exception as exc:
             print_pdf.unlink(missing_ok=True)
             logger.error("job=%s falha ao gerar cobrança Pix: %s", job_id, exc)
-            raise HTTPException(502, str(exc))
+            alerts.send_alert(
+                "pix_create_error",
+                "🚨 Falha ao gerar cobrança Pix",
+                f"Pedido #{job_id}: {exc}",
+                cooldown_seconds=900,
+            )
+            raise HTTPException(502, "Não foi possível gerar o Pix agora. Tente novamente em instantes.")
 
+        # Regrava exatamente o que foi cobrado: um /configure enviado enquanto o banco respondia
+        # não pode trocar 1 cópia paga por 50 impressas.
+        charged = {
+            k: job[k]
+            for k in ("page_range", "selected_pages", "copies", "duplex", "color_mode", "total_billable_pages", "amount")
+        }
         db.update_job(
             job_id,
             status="AWAITING_PAYMENT",
             pix_txid=charge.txid,
             pix_code=charge.copia_e_cola,
+            pix_mode=charge.mode,
+            **charged,
         )
         orig_pdf.unlink(missing_ok=True)
-        out = db.get_job(job_id)  # type: ignore
-        out["pix_mode"] = charge.mode
-        out["pix_qr_svg"] = build_qr_svg(charge.copia_e_cola, px=180)
-        return out
+        return public_job_view(db.get_job(job_id))  # type: ignore
 
 
 @router.get("/api/jobs/{job_id}/download")
@@ -617,26 +670,6 @@ def job_status(job_id: str) -> Dict[str, Any]:
     if not job:
         raise HTTPException(404, "Pedido não encontrado.")
 
-    if job["status"] == "AWAITING_PAYMENT" and job.get("pix_txid"):
-        s = db.get_settings()
-        mode = s.get("pix_mode", "MOCK").upper()
-        if mode in ("MERCADO_PAGO", "INTER_PJ"):
-            now = time.monotonic()
-            if now - _last_pix_check.get(job_id, 0.0) >= 2.5:
-                _last_pix_check[job_id] = now
-                try:
-                    gw = resolve_runtime("get_pix_gateway", get_pix_gateway)(s)
-                    st = gw.check_status(job["pix_txid"])
-                    if st.state == "approved":
-                        _trigger_print_if_unclaimed(
-                            job_id, f"Pix aprovado ({mode}).", e2e_id=st.e2e_id
-                        )
-                        job = db.get_job(job_id)  # type: ignore
-                except Exception:
-                    pass
-    if job["status"] == "AWAITING_PAYMENT":
-        s_now = db.get_settings()
-        job["pix_mode"] = s_now.get("pix_mode", "MOCK").upper()
-        if job.get("pix_code"):
-            job["pix_qr_svg"] = build_qr_svg(job["pix_code"], px=180)
-    return job
+    if job["status"] == "AWAITING_PAYMENT" and check_payment(job, "consulta do cliente", 2.5) == "approved":
+        job = db.get_job(job_id) or job
+    return public_job_view(job)

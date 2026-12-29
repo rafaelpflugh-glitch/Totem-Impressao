@@ -12,8 +12,8 @@ _PWA_ICONS = [
 ]
 
 CLIENT_MANIFEST_JSON: Dict[str, Any] = {
-    "name": "Totem Print — Impressão Expressa",
-    "short_name": "Totem Print",
+    "name": "PrintFácil — Impressão Expressa",
+    "short_name": "PrintFácil",
     "description": "Imprima PDFs, fotos, RG/CNH e tire xerox direto do celular via Pix.",
     "start_url": "/",
     "scope": "/",
@@ -52,7 +52,7 @@ CLIENT_MANIFEST_JSON: Dict[str, Any] = {
 }
 
 MANIFEST_JSON: Dict[str, Any] = {
-    "name": "Totem Print Técnico",
+    "name": "PrintFácil Técnico",
     "short_name": "Totem Admin",
     "start_url": "/admin",
     "scope": "/",
@@ -63,7 +63,7 @@ MANIFEST_JSON: Dict[str, Any] = {
 }
 
 PARTNER_MANIFEST_JSON: Dict[str, Any] = {
-    "name": "Totem Print Parceiro",
+    "name": "PrintFácil Parceiro",
     "short_name": "Meu Totem",
     "start_url": "/parceiro",
     "scope": "/",
@@ -73,7 +73,7 @@ PARTNER_MANIFEST_JSON: Dict[str, Any] = {
     "icons": _PWA_ICONS,
 }
 
-SERVICE_WORKER_JS = r"""const CACHE_NAME = "totem-print-pwa-v1";
+SERVICE_WORKER_JS = r"""const CACHE_NAME = "printfacil-pwa-v2";
 const STATIC_ASSETS = [
   "/icon-192.png",
   "/icon-512.png",
@@ -87,7 +87,7 @@ const OFFLINE_HTML = `<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#090b10" />
-  <title>Sem conexão — Totem Print</title>
+  <title>Sem conexão — PrintFácil</title>
   <style>
     body { margin:0; min-height:100vh; display:grid; place-items:center; padding:24px;
       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;

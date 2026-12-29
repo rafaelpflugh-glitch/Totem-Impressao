@@ -64,7 +64,7 @@ def count_pdf_pages(pdf_path: Path, max_pages: int = MAX_PDF_PAGES) -> int:
             f"PDF com {total} páginas excede o limite de {max_pages} páginas por pedido."
         )
     # Proteção contra PDF-bomba com dimensões absurdas
-    for idx in range(min(total, 10)):
+    for idx in range(total):
         try:
             box = reader.pages[idx].mediabox
             if float(box.width) > MAX_PDF_PAGE_DIM_PT or float(box.height) > MAX_PDF_PAGE_DIM_PT:

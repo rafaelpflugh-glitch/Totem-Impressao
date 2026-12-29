@@ -1,4 +1,3 @@
-import hmac
 import io
 import socket
 import sys
@@ -106,6 +105,27 @@ def is_maintenance_active(settings: Dict[str, str]) -> bool:
     )
 
 
+def public_block_reason(snap: PrinterSnapshot) -> str:
+    """Motivo da indisponibilidade em linguagem de cliente, sem flags nem dados da rede."""
+    flags = set(snap.error_flags or [])
+    reason = (snap.block_reason or "").lower()
+    if not snap.online:
+        return "Impressora sem conexão no momento. Tente novamente em alguns minutos."
+    if flags & {"noPaper", "inputTrayEmpty", "inputTrayMissing"} or "sem papel" in reason:
+        return "Impressora sem papel. Avise o responsável pelo local."
+    if "doorOpen" in flags:
+        return "A tampa da impressora está aberta. Feche a tampa para continuar."
+    if "jammed" in flags:
+        return "Há papel enroscado na impressora. Avise o responsável pelo local."
+    if "outputFull" in flags:
+        return "A bandeja de saída está cheia. Retire as folhas para continuar."
+    if flags & {"noToner", "markerSupplyMissing"}:
+        return "Impressora sem toner. O suporte precisa fazer a troca."
+    if snap.status in ("printing", "warmup") or "ocupada" in reason:
+        return "Impressora ocupada. Tente novamente em alguns segundos."
+    return "Impressora em verificação técnica. Tente novamente em alguns minutos."
+
+
 def _build_low_supply_alerts(snap: PrinterSnapshot, threshold: int = LOW_SUPPLY_THRESHOLD_PCT) -> List[str]:
     alerts_list: List[str] = []
     for name, pct in (snap.supplies or {}).items():
@@ -118,7 +138,7 @@ def require_admin(x_admin_pin: Optional[str], request: Optional[Request] = None)
     ip = security.get_client_ip(request) if request else "local"
     security.pin_guard.assert_not_locked("admin", ip)
     expected = db.get_setting("admin_pin", "1234")
-    if not x_admin_pin or not hmac.compare_digest(x_admin_pin, expected):
+    if not security.pins_match(x_admin_pin, expected):
         locked = security.pin_guard.record_failure("admin", ip)
         if locked:
             logger.warning("Bloqueio anti-força-bruta (/admin) ip=%s", ip)
@@ -138,11 +158,8 @@ def require_partner(x_partner_pin: Optional[str], request: Optional[Request] = N
     partner_pin = db.get_setting("partner_pin", "0000")
     admin_pin = db.get_setting("admin_pin", "1234")
     ok = bool(
-        x_partner_pin
-        and (
-            hmac.compare_digest(x_partner_pin, partner_pin)
-            or hmac.compare_digest(x_partner_pin, admin_pin)
-        )
+        security.pins_match(x_partner_pin, partner_pin)
+        or security.pins_match(x_partner_pin, admin_pin)
     )
     if not ok:
         locked = security.pin_guard.record_failure("partner", ip)

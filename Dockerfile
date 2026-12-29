@@ -3,6 +3,7 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TZ=America/Sao_Paulo \
+    TOTEM_DATA_DIR=/app/data \
     DEBIAN_FRONTEND=noninteractive
 
 # Dependencias de sistema:
@@ -32,8 +33,8 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY . .
 
 # Cria usuario nao-root e garante permissao nos diretorios persistentes
-RUN groupadd --system printfacil \
-    && useradd --system --gid printfacil --create-home --home-dir /home/printfacil printfacil \
+RUN groupadd --gid 1000 printfacil \
+    && useradd --uid 1000 --gid printfacil --create-home --home-dir /home/printfacil printfacil \
     && mkdir -p /app/data /app/logs /app/backups \
     && chown -R printfacil:printfacil /app
 

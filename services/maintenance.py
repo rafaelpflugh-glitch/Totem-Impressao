@@ -1,5 +1,6 @@
 import time
 
+import alerts
 import database as db
 from config import CLEANUP_MIN_MINUTES
 from logger import get_logger
@@ -15,6 +16,12 @@ def run_startup_recovery() -> int:
     recovered = db.recover_stuck_jobs()
     if recovered:
         logger.warning("Startup recovery marcou %d job(s) preso(s) como PENDING_AUDIT.", recovered)
+        alerts.send_alert(
+            "startup_recovery",
+            "🚨 Pedidos pagos interrompidos por reinício",
+            f"{recovered} pedido(s) aguardam decisão em /admin > Histórico (entregue ou estornar).",
+            force=True,
+        )
     return recovered
 
 
@@ -41,7 +48,7 @@ def _cleanup_expired_files() -> None:
         exp_mins = 10
     ttl_seconds = max(CLEANUP_MIN_MINUTES * 60, (exp_mins + 5) * 60)
     tmp_dir = get_tmp_dir()
-    for f in tmp_dir.glob("*.pdf"):
+    for f in [*tmp_dir.glob("*.pdf"), *tmp_dir.glob("*.ps")]:
         try:
             if now - f.stat().st_mtime <= ttl_seconds:
                 continue

@@ -44,6 +44,10 @@ BLOCKING_ERRORS = {
 }
 
 
+# Rede fora do ar ou resposta SNMP malformada: tratados igualmente como "sem leitura"
+SNMP_ERRORS = (OSError, ValueError, IndexError)
+
+
 # --- Codificador / Decodificador ASN.1 BER minimalista para SNMPv2c ---
 def _enc_len(n: int) -> bytes:
     if n < 0x80:
@@ -279,7 +283,7 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
         status_code = snmp.get(OID_HR_PRN_STATUS)
         life_count = snmp.get(OID_LIFE_COUNT)
         err_raw = snmp.get(OID_HR_ERR_STATE)
-    except (socket.timeout, OSError) as exc:
+    except SNMP_ERRORS as exc:
         return PrinterSnapshot(online=False, block_reason=f"Sem resposta SNMP: {exc}")
 
     status_str = PRINTER_STATUS_MAP.get(status_code, f"code_{status_code}")
@@ -292,7 +296,7 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
         known_levels = [v for v in tray_levels.values() if isinstance(v, int) and v != -2]
         if known_levels and all(v == 0 for v in known_levels):
             all_trays_empty = True
-    except (socket.timeout, OSError):
+    except SNMP_ERRORS:
         pass
 
     # Lê alertas críticos (severidade 3 = critical na Printer-MIB)
@@ -305,7 +309,7 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
                 desc = _as_text(descs.get(idx, "Alerta crítico"))
                 if desc:
                     critical_alerts.append(desc)
-    except (socket.timeout, OSError):
+    except SNMP_ERRORS:
         pass
 
     # Lê percentual dos suprimentos (toner, unidade de imagem, kit manutenção)
@@ -322,7 +326,7 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
                 supplies[name] = round((lv / mx) * 100)
             else:
                 supplies[name] = None
-    except (socket.timeout, OSError):
+    except SNMP_ERRORS:
         pass
 
     # Regra de Preflight: só libera Pix se máquina estiver pronta, com papel e sem falhas
