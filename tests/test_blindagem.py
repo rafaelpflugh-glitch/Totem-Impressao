@@ -318,6 +318,55 @@ class TestAbuse(Base):
         self.wait("j1", "REFUNDED")
         self.assertEqual(self.gw.refunds, [6.0])
 
+    def test_slow_link_does_not_cut_the_job_but_a_stalled_one_does(self):
+        import socket
+
+        import printer_io
+        clock = [0.0]
+
+        class SlowSocket:
+            """Aceita 1.000 bytes por segundo e para de vez ao chegar em `limit`."""
+
+            def __init__(self, limit: int) -> None:
+                self.limit, self.got = limit, b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def settimeout(self, _):
+                pass
+
+            def setsockopt(self, _level, option, value):
+                self.buffer = value if option == socket.SO_SNDBUF else None
+
+            def send(self, data) -> int:
+                if len(self.got) >= self.limit:
+                    raise socket.timeout("timed out")
+                clock[0] += 1
+                self.got += bytes(data[:1000])
+                return min(len(data), 1000)
+
+        def send(size: int, limit: int) -> bytes:
+            clock[0], sock = 0.0, SlowSocket(limit)
+            self.sock = sock
+            with patch.object(printer_io.socket, "create_connection", return_value=sock), patch.object(
+                printer_io.time, "monotonic", lambda: clock[0]
+            ):
+                printer_io._send_raw_9100("x", bytes(range(250)) * (size // 250))
+            return sock.got
+
+        # 300 s de envio, sem parar: chega inteiro e na ordem
+        self.assertEqual(send(300_000, 10**9), bytes(range(250)) * 1200)
+        self.assertLessEqual(self.sock.buffer, 256 * 1024)
+        with self.assertRaises(printer_io.PartialSendError):
+            send(300_000, 5_000)  # parou no meio
+        with self.assertRaises(printer_io.PartialSendError):
+            send(2_000_000, 10**9)  # passou do teto
+        self.assertLess(len(self.sock.got), 1_000_000)
+
     def test_lost_snmp_packet_is_retried_but_reset_is_sent_once(self):
         # Um pacote UDP perdido (Wi-Fi, VPN) não pode derrubar a leitura e estornar um pedido pago
         import socket

@@ -16,6 +16,9 @@ from config import (
     GS_TIMEOUT_SECONDS,
     POLL_INTERVAL_SECONDS,
     RECOVERABLE_PRINTER_TIMEOUT_S,
+    SEND_BUFFER_BYTES,
+    SEND_MAX_S,
+    SEND_STALL_TIMEOUT_S,
     SNMP_POST_IDLE_SETTLE_S,
     WARMUP_EXTENSION_S,
 )
@@ -130,8 +133,17 @@ def _send_raw_9100(ip: str, payload: bytes, copies: int = 1, timeout: float = 45
         try:
             with socket.create_connection((ip, 9100), timeout=timeout) as sock:
                 connected = True
-                sock.settimeout(timeout)
-                sock.sendall(payload)
+                # sendall() conta o tempo total e cortaria no meio um arquivo grande em conexão lenta
+                sock.settimeout(SEND_STALL_TIMEOUT_S)
+                # Sem este limite, megabytes ficam na fila do sistema e a conferência do contador
+                # começa (e pode estornar) antes de o arquivo chegar à impressora
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER_BYTES)
+                deadline = time.monotonic() + SEND_MAX_S
+                pending = memoryview(payload)
+                while pending:
+                    if time.monotonic() > deadline:
+                        raise socket.timeout("envio lento demais")
+                    pending = pending[sock.send(pending[:65536]):]
         except OSError as exc:
             if connected or idx > 0:
                 raise PartialSendError(f"cópia {idx + 1} de {total}: {exc}") from exc
