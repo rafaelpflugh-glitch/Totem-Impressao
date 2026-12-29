@@ -398,6 +398,9 @@ def print_pdf_and_audit(
         if recoverable_flags:
             # A Lexmark liga serviceRequested junto com falta de papel ou tampa aberta: não é defeito
             fatal_flags.discard("serviceRequested")
+        if "doorOpen" in err_set:
+            # Com a tampa aberta o cartucho desencaixa e ela acusa toner ausente; papel preso continua fatal
+            fatal_flags &= {"jammed"}
 
         if fatal_flags:
             consecutive_fault += 1

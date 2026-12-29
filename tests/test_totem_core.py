@@ -215,6 +215,14 @@ class TestAntiFraudAndColorPrint(unittest.TestCase):
         first = S(online=True, status="idle", life_count=300, can_accept_job=True)
         empty = S(online=True, status="other", life_count=301, error_flags=flags)
         self.assertEqual(run([first, empty, empty, empty, S(online=True, status="idle", life_count=303)]), "SUCCESS")
+        # Sinais reais com a tampa aberta: o toner "some" até fechar
+        door = S(online=True, status="other", life_count=301,
+                 error_flags=["doorOpen", "markerSupplyMissing", "noToner", "offline"])
+        self.assertEqual(run([first, door, door, door, S(online=True, status="idle", life_count=303)]), "SUCCESS")
+        jam = S(online=True, status="other", life_count=301, error_flags=["doorOpen", "jammed"])
+        self.assertEqual(run([first, jam, jam]), "JAM_OR_ERROR")
+        no_toner = S(online=True, status="other", life_count=301, error_flags=["noToner"])
+        self.assertEqual(run([first, no_toner, no_toner]), "JAM_OR_ERROR")
         # Sozinho, continua sendo defeito
         alone = S(online=True, status="other", life_count=301, error_flags=["serviceRequested"])
         self.assertEqual(run([first, alone, alone]), "JAM_OR_ERROR")
