@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # --- OIDs Padrão RFC 2790 (Host-Resources) e RFC 3805 (Printer-MIB) ---
 OID_SYS_DESCR        = "1.3.6.1.2.1.1.1.0"
+OID_SYS_UPTIME       = "1.3.6.1.2.1.1.3.0"
 OID_HR_DEV_STATUS    = "1.3.6.1.2.1.25.3.2.1.5.1"
 OID_HR_PRN_STATUS    = "1.3.6.1.2.1.25.3.5.1.1.1"
 OID_HR_ERR_STATE     = "1.3.6.1.2.1.25.3.5.1.2.1"
@@ -235,6 +236,8 @@ class PrinterSnapshot:
     is_color: bool = False
     can_accept_job: bool = False
     block_reason: str = ""
+    uptime_seconds: Optional[float] = None
+    paper_sheets: Optional[int] = None  # None = a impressora não informa quantidade exata
 
 
 def _detect_color_from_supplies(supplies: Dict[str, Optional[int]]) -> bool:
@@ -283,6 +286,7 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
         status_code = snmp.get(OID_HR_PRN_STATUS)
         life_count = snmp.get(OID_LIFE_COUNT)
         err_raw = snmp.get(OID_HR_ERR_STATE)
+        uptime = snmp.get(OID_SYS_UPTIME)
     except SNMP_ERRORS as exc:
         return PrinterSnapshot(online=False, block_reason=f"Sem resposta SNMP: {exc}")
 
@@ -291,11 +295,15 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
 
     # Verifica se todas as bandejas com leitura conhecida estão sem papel (0)
     all_trays_empty = False
+    paper_sheets: Optional[int] = None
     try:
         tray_levels = snmp.walk(OID_INPUT_LVL_BASE)
         known_levels = [v for v in tray_levels.values() if isinstance(v, int) and v != -2]
         if known_levels and all(v == 0 for v in known_levels):
             all_trays_empty = True
+        # Nível negativo é "desconhecido" ou "tem algum": aí não dá para somar
+        if known_levels and all(isinstance(v, int) and v >= 0 for v in tray_levels.values()):
+            paper_sheets = sum(tray_levels.values())
     except SNMP_ERRORS:
         pass
 
@@ -355,4 +363,6 @@ def read_printer_snapshot(ip: str, community: str = "public") -> PrinterSnapshot
         is_color=_detect_color_from_supplies(supplies),
         can_accept_job=can_accept,
         block_reason=reason,
+        uptime_seconds=uptime / 100.0 if isinstance(uptime, int) else None,
+        paper_sheets=paper_sheets,
     )

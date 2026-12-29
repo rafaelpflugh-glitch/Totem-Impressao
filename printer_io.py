@@ -1,3 +1,4 @@
+import io
 import os
 import shutil
 import socket
@@ -7,6 +8,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Set
+
+from PIL import Image, ImageStat
 
 from config import (
     FINAL_CONFIRM_DELAY_SECONDS,
@@ -45,11 +48,13 @@ MAX_WARMUP_EXTENSION_SECONDS = WARMUP_EXTENSION_S
 
 @dataclass
 class PrintAuditResult:
+    # queue_clear=False: pode haver folhas esperando na memória da impressora (não estornar ainda)
     status: str  # SUCCESS | JAM_OR_ERROR | COUNTER_MISMATCH | SEND_ERROR | PRINTER_BLOCKED | PENDING_AUDIT
     message: str
     count_before: Optional[int] = None
     count_after: Optional[int] = None
     actual_delta: int = 0
+    queue_clear: bool = True
 
 
 def find_ghostscript() -> Optional[str]:
@@ -135,6 +140,32 @@ def _send_raw_9100(ip: str, payload: bytes, copies: int = 1, timeout: float = 45
             time.sleep(0.4)
 
 
+def preflight_pdf(pdf_path: Path) -> Optional[list]:
+    """Renderiza em baixa resolução ANTES de cobrar. Devolve a cobertura de toner (%) por página.
+
+    Também garante que o arquivo é imprimível: melhor recusar agora do que estornar depois.
+    """
+    gs = find_ghostscript()
+    if not gs:
+        return None
+    with tempfile.TemporaryDirectory(prefix="totem_pf_", dir=pdf_path.parent) as td:
+        proc = subprocess.run(
+            [gs, "-dNOPAUSE", "-dBATCH", "-dSAFER", "-q", "-sDEVICE=pgmraw", "-r24",
+             "-sPAPERSIZE=a4", "-dFIXEDMEDIA", "-dPDFFitPage", "-dMaxBitmap=67108864",
+             f"-sOutputFile={Path(td) / 'p%04d.pgm'}", str(pdf_path)],
+            capture_output=True, text=True, timeout=GS_TIMEOUT_SECONDS,
+        )
+        files = sorted(Path(td).glob("*.pgm"))
+        if proc.returncode != 0 or not files:
+            raise RuntimeError(f"Ghostscript recusou o arquivo: {(proc.stderr or proc.stdout or '')[:200]}")
+        coverage = []
+        for item in files:
+            # Da memória: o Pillow mapeia PGM em disco e o Windows não deixaria apagar o arquivo
+            with Image.open(io.BytesIO(item.read_bytes())) as img:
+                coverage.append(round(100.0 * (1 - ImageStat.Stat(img.convert("L")).mean[0] / 255.0), 1))
+        return coverage
+
+
 def _wrap_pjl(
     body: bytes,
     language: str,
@@ -199,6 +230,7 @@ def print_pdf_and_audit(
     duplex_counter_mode: str = "per_face",
     on_progress: Optional[Callable[[str], None]] = None,
     on_recoverable_alert: Optional[Callable[[Set[str]], None]] = None,
+    on_sending: Optional[Callable[[Optional[int]], None]] = None,
     **kwargs: Any,
 ) -> PrintAuditResult:
     def _emit_progress(msg: str) -> None:
@@ -257,6 +289,8 @@ def print_pdf_and_audit(
                 duplex=duplex,
                 color_mode=norm_color,
             )
+            if on_sending:
+                on_sending(count_before)
             _send_raw_9100(ip, payload, copies=copies)
         else:
             mode_used = f"PDF + PJL {color_label} (sem Ghostscript)"
@@ -267,6 +301,8 @@ def print_pdf_and_audit(
                 duplex=duplex,
                 color_mode=norm_color,
             )
+            if on_sending:
+                on_sending(count_before)
             _send_raw_9100(ip, payload, copies=copies)
     except PartialSendError as exc:
         # Folhas ainda podem sair: segue para a auditoria e estorna só o que o contador não registrar
@@ -327,6 +363,7 @@ def print_pdf_and_audit(
                     count_before=count_before,
                     count_after=last_snap.life_count,
                     actual_delta=max(0, last_d),
+                    queue_clear=False,
                 )
             continue
 
@@ -369,6 +406,7 @@ def print_pdf_and_audit(
                     count_before=count_before,
                     count_after=snap.life_count,
                     actual_delta=max(0, delta),
+                    queue_clear=False,
                 )
             continue
 
@@ -401,6 +439,7 @@ def print_pdf_and_audit(
                     count_before=count_before,
                     count_after=snap.life_count,
                     actual_delta=max(0, delta),
+                    queue_clear=False,
                 )
             idle_stable_since = None
             continue
@@ -461,4 +500,5 @@ def print_pdf_and_audit(
         count_before=count_before,
         count_after=final_after,
         actual_delta=max(0, final_delta),
+        queue_clear=last_snap.online and last_snap.status == "idle" and last_snap.can_accept_job,
     )

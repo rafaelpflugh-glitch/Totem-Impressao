@@ -1,3 +1,4 @@
+import threading
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
@@ -12,12 +13,14 @@ import pdf_tools
 import scanner_io
 import security
 import ui
-from config import MAX_PDF_PAGES, MAX_UPLOAD_BYTES
+from config import MAX_PARALLEL_CONVERSIONS, MAX_PDF_PAGES, MAX_TMP_BYTES, MAX_UPLOAD_BYTES
 from logger import get_logger
 from pix_gateway import get_pix_gateway
 from services.maintenance import cleanup_job_files
 from services.pix_reconcile import check_payment
+from printer_io import preflight_pdf
 from services.print_worker import pix_create_lock, print_lock
+from services.retained import retained_jobs
 from services.state import (
     _render_pwa_icon_png,
     build_qr_svg,
@@ -81,6 +84,34 @@ def public_job_view(job: Dict[str, Any]) -> Dict[str, Any]:
     elif status not in ("PRINTING", "DRAFT"):
         out["message"] = ""
     return out
+
+
+_conversion_slots = threading.BoundedSemaphore(MAX_PARALLEL_CONVERSIONS)
+HELD_MESSAGE = "A impressora está terminando o pedido de outro cliente. Tente novamente em instantes."
+
+
+def _in_conversion_slot(fn, *args):
+    """Limita conversões simultâneas e o disco usado, para uma enxurrada de envios não derrubar o totem."""
+    used = sum(p.stat().st_size for p in get_tmp_dir().glob("*.pdf") if p.exists())
+    if used > MAX_TMP_BYTES or not _conversion_slots.acquire(timeout=25):
+        raise HTTPException(503, "Muitos envios ao mesmo tempo. Tente novamente em um minuto.")
+    try:
+        return fn(*args)
+    finally:
+        _conversion_slots.release()
+
+
+def _setting_number(settings: Dict[str, str], key: str) -> float:
+    try:
+        return float(settings.get(key) or db.DEFAULT_SETTINGS[key])
+    except ValueError:
+        return float(db.DEFAULT_SETTINGS[key])
+
+
+def _check_order_size(total_pages: int, settings: Dict[str, str]) -> None:
+    limit = int(_setting_number(settings, "max_pages_per_order"))
+    if total_pages > limit:
+        raise HTTPException(400, f"O limite é de {limit} páginas por pedido. Divida em mais de um pedido.")
 
 
 async def _read_limited(file: UploadFile) -> bytes:
@@ -228,7 +259,7 @@ async def pwa_share_target(
 
     fname = (file.filename or "arquivo_compartilhado").strip()
     try:
-        job, _ = await run_in_threadpool(_create_upload_job, raw, fname)
+        job, _ = await run_in_threadpool(_in_conversion_slot, _create_upload_job, raw, fname)
     except Exception as exc:
         logger.warning("Compartilhamento recusado: %s", exc)
         return RedirectResponse(url="/?share_err=invalid", status_code=303)
@@ -256,6 +287,8 @@ def public_status() -> Dict[str, Any]:
         available, reason = False, "Totem em manutenção, voltamos em instantes."
     elif live_state["printing_busy"] or print_lock.locked():
         available, reason = False, "Outra impressão está saindo agora. Aguarde alguns segundos e atualize."
+    elif retained_jobs():
+        available, reason = False, HELD_MESSAGE
     elif not snap.can_accept_job:
         available, reason = False, public_block_reason(snap)
     else:
@@ -302,9 +335,11 @@ async def upload_file(request: Request, file: UploadFile = File(...)) -> Dict[st
     fname = (file.filename or "documento").strip()
     try:
         # Em outra thread: converter uma foto grande não pode travar os outros clientes
-        job, low_res_warning = await run_in_threadpool(_create_upload_job, raw, fname)
+        job, low_res_warning = await run_in_threadpool(_in_conversion_slot, _create_upload_job, raw, fname)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    except HTTPException:
+        raise
     except Exception:
         logger.exception("Falha ao processar upload")
         raise HTTPException(400, "Não foi possível ler este arquivo. Tente enviar em PDF ou foto.")
@@ -353,10 +388,12 @@ async def upload_id(
         return w1 or w2
 
     try:
-        low_res_warning = await run_in_threadpool(_build)
+        low_res_warning = await run_in_threadpool(_in_conversion_slot, _build)
     except ValueError as exc:
         cleanup_job_files(job_id)
         raise HTTPException(400, str(exc))
+    except HTTPException:
+        raise
     except Exception:
         cleanup_job_files(job_id)
         logger.exception("Falha ao montar frente e verso")
@@ -535,6 +572,8 @@ def configure_job(job_id: str, req: ConfigureReq) -> Dict[str, Any]:
 
     selected_pages = len(indices)
     total_billable = selected_pages * copies
+    if job["job_type"] != "SCAN_PDF":
+        _check_order_size(total_billable, db.get_settings())
     duplex = (job["job_type"] != "SCAN_PDF") and bool(req.duplex) and selected_pages > 1
 
     supports_color = db.get_setting("printer_supports_color", "0") == "1"
@@ -555,6 +594,24 @@ def configure_job(job_id: str, req: ConfigureReq) -> Dict[str, Any]:
     if not saved:
         raise HTTPException(409, "Este pedido já foi para o pagamento e não pode mais ser alterado.")
     return public_job_view(db.get_job(job_id))  # type: ignore
+
+
+def _preflight(job: Dict[str, Any], print_pdf, settings: Dict[str, str]) -> None:
+    """Antes de cobrar: o arquivo imprime mesmo? Alguma folha é praticamente toda preta?"""
+    try:
+        coverage = preflight_pdf(print_pdf)
+    except Exception as exc:
+        print_pdf.unlink(missing_ok=True)
+        logger.warning("job=%s recusado no preflight: %s", job["id"], exc)
+        raise HTTPException(400, "Este arquivo não pode ser impresso. Salve em PDF novamente ou envie como foto.")
+    limit = _setting_number(settings, "max_ink_coverage_pct")
+    if coverage and limit > 0 and max(coverage) > limit:
+        print_pdf.unlink(missing_ok=True)
+        page = pdf_tools.parse_page_range(job["page_range"], int(job["orig_pages"]))[coverage.index(max(coverage))] + 1
+        logger.info("job=%s recusado: página %d com %.0f%% de toner", job["id"], page, max(coverage))
+        raise HTTPException(
+            400, f"A página {page} é quase toda escura e gasta toner demais. Use fundo claro ou retire essa página."
+        )
 
 
 @router.post("/api/jobs/{job_id}/pix")
@@ -584,9 +641,18 @@ def create_pix_for_job(job_id: str, request: Request) -> Dict[str, Any]:
         if job["job_type"] != "SCAN_PDF":
             if live_state["printing_busy"] or print_lock.locked():
                 raise HTTPException(503, "Máquina imprimindo outro pedido. Tente em alguns segundos.")
+            _check_order_size(int(job["total_billable_pages"]), s)
+            if retained_jobs():
+                raise HTTPException(503, HELD_MESSAGE)
             snap = _refresh_snapshot()
             if not snap.can_accept_job:
                 raise HTTPException(503, public_block_reason(snap))
+            sheets = int(job["selected_pages"])
+            sheets = ((sheets + 1) // 2 if job["duplex"] else sheets) * int(job["copies"])
+            if snap.paper_sheets is not None and snap.paper_sheets < sheets:
+                raise HTTPException(
+                    409, f"Há papel para cerca de {snap.paper_sheets} folhas. Reduza o pedido ou avise o responsável."
+                )
 
         tmp_dir = get_tmp_dir()
         orig_pdf = tmp_dir / f"{job_id}_orig.pdf"
@@ -601,6 +667,8 @@ def create_pix_for_job(job_id: str, request: Request) -> Dict[str, Any]:
             print_pdf.unlink(missing_ok=True)
             logger.error("job=%s falha ao preparar páginas: %s", job_id, exc)
             raise HTTPException(400, "Não foi possível preparar as páginas. Envie o arquivo novamente.")
+        if job["job_type"] != "SCAN_PDF":
+            _preflight(job, print_pdf, s)
 
         base_url = get_effective_base_url(s)
         webhook_url = f"{base_url}/api/webhooks/mercadopago" if base_url.startswith("https://") else None

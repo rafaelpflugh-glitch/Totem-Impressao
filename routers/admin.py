@@ -23,6 +23,7 @@ import ui
 from logger import get_logger
 from printer_io import print_pdf_and_audit
 from services import state as st
+from services.maintenance import set_maintenance
 from services.print_worker import calc_proportional_refund, expected_counter_delta, print_lock, refund_job
 from services.state import (
     _build_low_supply_alerts,
@@ -463,6 +464,8 @@ def admin_save_settings(
         "maintenance_mode",
         "support_whatsapp",
         "pix_expire_minutes",
+        "max_pages_per_order",
+        "max_ink_coverage_pct",
         "telegram_bot_token",
         "telegram_chat_id",
     }
@@ -483,6 +486,8 @@ def admin_save_settings(
         "price_scan_page": (0.01, 500.0, 2),
         "revenue_share_pct": (0.0, 100.0, 1),
         "pix_expire_minutes": (2.0, 60.0, 0),
+        "max_pages_per_order": (1.0, 2500.0, 0),
+        "max_ink_coverage_pct": (0.0, 100.0, 0),
     }
     for k, (lo, hi, dec) in numeric_bounds.items():
         if k in clean:
@@ -503,7 +508,7 @@ def admin_save_settings(
         clean["maintenance_mode"] = "1" if m_on else "0"
         # Só age se mudou: salvar um preço não pode encerrar uma manutenção em andamento
         if m_on != is_maintenance_active(current):
-            _set_maintenance(m_on, "MANUTENCAO", current, live_state["snapshot"].life_count)
+            set_maintenance(m_on, "MANUTENCAO", current, live_state["snapshot"].life_count)
     db.update_settings(clean)
     _refresh_snapshot()
     return {"ok": True}
@@ -716,27 +721,21 @@ def admin_resolve_audit(
         job = db.get_job(job_id)
         if not job:
             raise HTTPException(404, "Pedido não encontrado.")
-        if job["status"] != "PENDING_AUDIT":
+        previous = job["status"]
+        # Trava atômica: o watchdog pode estar resolvendo o mesmo pedido pelo contador
+        claimed = previous in ("PENDING_AUDIT", "RETAINED") and db.update_job_if_status(
+            job_id, previous, status="COMPLETED" if req.action == "delivered" else "REFUNDING"
+        )
+        if not claimed:
             raise HTTPException(409, f"Pedido não está em auditoria (atual: {job['status']}).")
         if req.action == "delivered":
             db.update_job(
-                job_id, status="COMPLETED", message=f"{job.get('message') or ''} | Entrega confirmada no painel."
+                job_id, message=f"{job.get('message') or ''} | Entrega confirmada no painel."
             )
             logger.info("job=%s auditoria encerrada: entregue", job_id)
             return {"ok": True, "message": "Pedido marcado como entregue."}
         res = refund_job(job, float(job["amount"]), "ADMIN_AUDIT_REFUND", "Estornado após auditoria")
     return {"ok": res.success, "message": res.message}
-
-
-def _set_maintenance(enable: bool, reason: str, settings: Dict[str, str], counter: Optional[int]) -> None:
-    active = db.get_active_maintenance()
-    if enable and not active:
-        db.start_maintenance(settings["machine_id"], reason[:60], counter)
-    elif not enable and active:
-        db.finish_maintenance(int(active["id"]), counter)
-    db.update_settings(
-        {"maintenance_mode": "1" if enable else "0", "machine_mode": "MAINTENANCE" if enable else "ONLINE"}
-    )
 
 
 @router.post("/api/admin/maintenance")
@@ -747,7 +746,7 @@ def admin_maintenance(
 ) -> Dict[str, Any]:
     require_admin(x_admin_pin, request=request)
     snap = _refresh_snapshot()
-    _set_maintenance(req.enable, req.reason, db.get_settings(), snap.life_count)
+    set_maintenance(req.enable, req.reason, db.get_settings(), snap.life_count)
     return {"ok": True, "machine_mode": db.get_setting("machine_mode")}
 
 
@@ -827,6 +826,8 @@ def partner_dashboard(
         "PENDING_AUDIT": "Em auditoria",
         "EXPIRED": "Expirado",
         "LATE_PAYMENT_REFUND": "Estornando",
+        "REFUNDING": "Estornando",
+        "RETAINED": "Parado na impressora",
     }
 
     clean_jobs = []

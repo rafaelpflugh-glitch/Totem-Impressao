@@ -40,3 +40,11 @@ PIX_LATE_FAST_MINUTES = 40            # depois disso, passa a consultar a cada 3
 PIX_LATE_SLOW_INTERVAL_S = 1800.0
 PIX_LATE_WINDOW_MINUTES = 24 * 60     # por quanto tempo procurar pagamento atrasado
 MP_MIN_EXPIRATION_MINUTES = 30        # mínimo aceito pelo Mercado Pago para Pix
+
+# --- Anti-abuso ---
+RETAINED_IDLE_CONFIRM_S = 60.0        # impressora pronta e parada por este tempo = fila vazia
+CIRCUIT_BREAKER_FAILURES = 3          # falhas físicas seguidas que pausam o totem
+CIRCUIT_BREAKER_WINDOW_MINUTES = 120
+MAX_TMP_BYTES = 2 * 1024 * 1024 * 1024  # teto de disco para arquivos temporários (2 GB)
+MAX_PARALLEL_CONVERSIONS = 2          # fotos grandes usam muita memória
+BACKUPS_TO_KEEP = 14

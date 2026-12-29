@@ -1,3 +1,4 @@
+import sys
 import threading
 import webbrowser
 from contextlib import asynccontextmanager
@@ -7,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 
 import database as db
+from instance_lock import AlreadyRunning, acquire_instance_lock
 from logger import get_logger
 from middleware import BodyLimitMiddleware, SecurityHeadersMiddleware
 from pix_gateway import get_pix_gateway, refund_with_retry
@@ -98,6 +100,8 @@ logger = get_logger("app")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Antes da recuperação: uma 2ª cópia aberta por engano mexeria nos pedidos em andamento
+    instance_lock = acquire_instance_lock()
     run_startup_recovery()
     logger.info("PrintFácil iniciado (lifespan startup OK).")
     threading.Thread(target=snmp_watchdog_loop, daemon=True).start()
@@ -114,6 +118,7 @@ async def lifespan(_app: FastAPI):
     finally:
         if st.tunnel_mgr:
             st.tunnel_mgr.stop()
+        instance_lock.close()
 
 
 # Sem /docs e /openapi.json: não há por que publicar o mapa das rotas de /admin
@@ -134,5 +139,11 @@ if __name__ == "__main__":
     logger.info("PrintFácil iniciando...")
     logger.info("Painel Técnico  : %s", url)
     logger.info("Portal da Loja  : http://127.0.0.1:%s/parceiro", PORT)
-    threading.Timer(1.5, lambda: webbrowser.open(url)).start()
+    try:
+        acquire_instance_lock().close()
+    except AlreadyRunning as exc:
+        logger.error("%s", exc)
+        sys.exit(3)
+    if "--sem-navegador" not in sys.argv:
+        threading.Timer(1.5, lambda: webbrowser.open(url)).start()
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="warning")

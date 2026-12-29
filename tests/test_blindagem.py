@@ -18,7 +18,7 @@ import database as db
 import pix_gateway
 import printer_io
 import security
-from services import pix_reconcile, state
+from services import pix_reconcile, retained, state
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
 
 
@@ -77,6 +77,7 @@ class Base(unittest.TestCase):
         security.rate_limiter.reset()
         state._last_pix_check.clear()
         pix_reconcile._closed_at_bank.clear()
+        retained._idle_since.clear()
         self.http = TestClient(totem_app.app)  # sem "with": não inicia watchdog nem túnel
         self.admin = {"X-Admin-Pin": "1234"}
 
@@ -168,7 +169,7 @@ class TestMoney(Base):
     def test_partial_refund_flow_and_report(self):
         self.job(status="PAID")
         (self.tmp / "j1_print.pdf").write_bytes(pdf_bytes(5))
-        res = printer_io.PrintAuditResult("JAM_OR_ERROR", "atolou", 100, 103, 3)
+        res = printer_io.PrintAuditResult("COUNTER_MISMATCH", "faltou", 100, 103, 3)
         with patch("services.print_worker.print_pdf_and_audit", return_value=res):
             totem_app._execute_print_job("j1")
         self.assertEqual(self.gw.refunds, [4.0])
@@ -220,9 +221,14 @@ class TestMoney(Base):
         db.update_settings({"pix_mode": "MERCADO_PAGO"})
         self.assertEqual(db.get_financial_report("today")["summary"]["gross_revenue"], 10.0)
 
+    def test_pay_mock_needs_admin_pin(self):
+        self.job(pix_txid="MOCKX", pix_mode="MOCK")
+        self.assertEqual(self.http.post("/api/jobs/j1/pay-mock").status_code, 401)
+        self.assertEqual(db.get_job("j1")["status"], "AWAITING_PAYMENT")
+
     def test_pay_mock_refuses_real_charge(self):
         self.job()
-        self.assertEqual(self.http.post("/api/jobs/j1/pay-mock").status_code, 403)
+        self.assertEqual(self.http.post("/api/jobs/j1/pay-mock", headers=self.admin).status_code, 403)
         self.assertEqual(db.get_job("j1")["status"], "AWAITING_PAYMENT")
 
     def test_old_database_is_migrated(self):
@@ -236,6 +242,133 @@ class TestMoney(Base):
             )
         db.init_db()
         self.assertEqual(db.get_job("old")["pix_mode"], "MOCK")
+
+
+class TestAbuse(Base):
+    """Golpes físicos e de volume."""
+
+    def hold(self, jid="j1", printed=2):
+        self.job(jid, "PAID")
+        (self.tmp / f"{jid}_print.pdf").write_bytes(pdf_bytes(5))
+        res = printer_io.PrintAuditResult("JAM_OR_ERROR", "sem papel", 100, 100 + printed, printed, queue_clear=False)
+
+        def fake(**kw):
+            kw["on_sending"](100)
+            return res
+
+        with patch("services.print_worker.print_pdf_and_audit", side_effect=fake):
+            totem_app._execute_print_job(jid)
+
+    def test_tray_trick_gets_no_refund_while_job_is_in_printer(self):
+        self.hold()
+        self.assertEqual((db.get_job("j1")["status"], self.gw.refunds), ("RETAINED", []))
+        empty = PrinterSnapshot(online=True, status="idle", life_count=102, error_flags=["noPaper"])
+        for _ in range(3):
+            retained.resolve_retained(empty)
+        self.assertEqual(self.gw.refunds, [])
+        retained.resolve_retained(snap(105))  # recolocou o papel e as folhas saíram
+        self.assertEqual((db.get_job("j1")["status"], self.gw.refunds), ("COMPLETED", []))
+
+    def test_printer_restart_clears_queue_and_refunds_missing(self):
+        self.hold()
+        db.update_job("j1", sent_at=(datetime.now() - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S"))
+        retained.resolve_retained(snap(102, uptime_seconds=99999))
+        self.assertEqual(db.get_job("j1")["status"], "RETAINED")
+        for _ in range(3):
+            retained.resolve_retained(snap(102, uptime_seconds=40))
+        self.wait("j1", "REFUNDED")
+        self.assertEqual(self.gw.refunds, [6.0])
+
+    def test_empty_queue_refunds_after_quiet_period(self):
+        self.hold()
+        retained.resolve_retained(snap(102))
+        self.assertEqual(db.get_job("j1")["status"], "RETAINED")
+        with patch.object(retained, "RETAINED_IDLE_CONFIRM_S", 0):
+            retained.resolve_retained(snap(103))  # ainda saiu uma folha: recomeça a contagem
+            self.assertEqual(db.get_job("j1")["status"], "RETAINED")
+            retained.resolve_retained(snap(103))
+        self.wait("j1", "REFUNDED")
+        self.assertEqual(self.gw.refunds, [4.0])
+
+    def test_nobody_buys_or_prints_behind_a_held_job(self):
+        self.hold()
+        self.assertFalse(self.http.get("/api/public/status").json()["available"])
+        jid = self.http.post("/api/jobs/upload", files={"file": ("a.pdf", pdf_bytes(), "application/pdf")}).json()["id"]
+        self.assertEqual(self.http.post(f"/api/jobs/{jid}/pix").status_code, 503)
+        self.job("j2", "PAID")
+        (self.tmp / "j2_print.pdf").write_bytes(pdf_bytes())
+        with patch("services.print_worker.print_pdf_and_audit") as send:
+            totem_app._execute_print_job("j2")
+        send.assert_not_called()
+        self.assertEqual((db.get_job("j2")["status"], self.gw.refunds), ("REFUNDED", [10.0]))
+
+    def test_physical_stops_keep_queue_flag(self):
+        pdf = self.tmp / "x.pdf"
+        pdf.write_bytes(pdf_bytes())
+        jam = PrinterSnapshot(online=True, status="idle", life_count=101, error_flags=["jammed"])
+        seq = iter([snap(100)])
+        with patch.object(printer_io, "read_printer_snapshot", lambda **_k: next(seq, jam)), \
+             patch.object(printer_io, "find_ghostscript", return_value=None), \
+             patch.object(printer_io, "_send_raw_9100"), patch.object(printer_io, "POLL_INTERVAL_SECONDS", 0):
+            res = printer_io.print_pdf_and_audit("x", str(pdf), expected_pages=3)
+        self.assertEqual((res.status, res.actual_delta, res.queue_clear), ("JAM_OR_ERROR", 1, False))
+
+    def test_circuit_breaker_pauses_after_serial_failures(self):
+        for i in range(3):
+            self.hold(f"f{i}")
+            self.assertEqual(db.get_setting("maintenance_mode"), "1" if i == 2 else "0")
+            db.update_job(f"f{i}", status="REFUNDED")
+        self.http.post("/api/admin/maintenance", json={"enable": False}, headers=self.admin)
+        self.assertEqual(db.get_setting("maintenance_mode"), "0")
+
+    def test_restart_mid_print_and_before_print(self):
+        self.job("sent", "PRINTING", count_before=100, sent_at=db.now_iso())
+        self.job("paid", "PAID")
+        with patch.object(db, "recover_stuck_jobs", wraps=db.recover_stuck_jobs):
+            totem_app.run_startup_recovery()
+        self.assertEqual(db.get_job("sent")["status"], "RETAINED")
+        self.wait("paid", "REFUNDED", "REFUND_ERROR")
+        self.assertEqual(db.get_job("paid")["status"], "REFUNDED")
+
+    def test_order_limit_paper_and_dark_page(self):
+        def upload(raw, name="a.pdf"):
+            return self.http.post("/api/jobs/upload", files={"file": (name, raw, "application/octet-stream")}).json()["id"]
+
+        jid = upload(pdf_bytes(3))
+        r = self.http.post(f"/api/jobs/{jid}/configure", json={"copies": 50})
+        self.assertEqual((r.status_code, "100 páginas" in r.json()["detail"]), (400, True))
+        with patch("services.watchdog.read_printer_snapshot", lambda **_k: snap(paper_sheets=2)):
+            self.assertEqual(self.http.post(f"/api/jobs/{jid}/pix").status_code, 409)
+        if printer_io.find_ghostscript():
+            self.assertEqual(self.http.post(f"/api/jobs/{jid}/pix").status_code, 200)
+            buf = io.BytesIO()
+            Image.new("L", (1240, 1754), 0).save(buf, "PDF", resolution=150)
+            r = self.http.post(f"/api/jobs/{upload(buf.getvalue())}/pix")
+            self.assertEqual((r.status_code, "página 1" in r.json()["detail"]), (400, True))
+
+    def test_only_one_instance(self):
+        import instance_lock
+        with patch.object(instance_lock, "DATA_DIR", self.tmp):
+            first = instance_lock.acquire_instance_lock()
+            with self.assertRaises(instance_lock.AlreadyRunning):
+                instance_lock.acquire_instance_lock()
+            first.close()
+            instance_lock.acquire_instance_lock().close()
+
+    def test_daily_backup_is_readable_and_rotates(self):
+        from services import maintenance
+        self.job()
+        folder = self.tmp / "bk"
+        folder.mkdir()
+        for d in range(1, 20):
+            (folder / f"totem_2020-01-{d:02d}.db").write_bytes(b"x")
+        with patch.object(maintenance, "BACKUPS_DIR", folder):
+            self.assertTrue(maintenance.maybe_daily_backup())
+            self.assertFalse(maintenance.maybe_daily_backup())
+        files = sorted(folder.glob("*.db"))
+        self.assertEqual(len(files), 14)
+        with patch.object(db, "DB_PATH", files[-1]):
+            self.assertEqual(db.get_job("j1")["amount"], 10.0)
 
 
 class TestPrinter(Base):

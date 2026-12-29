@@ -5,10 +5,12 @@ from typing import Any, Dict, Optional
 
 import alerts
 import database as db
+import security
 from config import DAILY_SUMMARY_HOUR, LOW_SUPPLY_THRESHOLD_PCT, PRINTER_OFFLINE_ALERT_S
 from logger import get_logger
-from services.maintenance import _cleanup_expired_files
+from services.maintenance import _cleanup_expired_files, maybe_daily_backup
 from services.print_worker import print_lock
+from services.retained import resolve_retained, retained_jobs
 from services.state import is_maintenance_active, live_state
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
 
@@ -113,17 +115,46 @@ def _maybe_send_keep_awake(settings: Dict[str, str]) -> None:
         pass
 
 
+_last_presence_code = ""
+
+
+def _show_presence_code(settings: Dict[str, str]) -> None:
+    """Mostra no visor da impressora o código que o cliente digita para usar o scanner."""
+    global _last_presence_code
+    if settings.get("require_scan_presence_code") != "1":
+        _last_presence_code = ""
+        return
+    code, _ = security.current_presence_code(settings.get("presence_secret", ""))
+    if code == _last_presence_code:
+        return
+    uel = b"\x1b%-12345X"
+    cmd = uel + f'@PJL\r\n@PJL RDYMSG DISPLAY="CODIGO DO SCANNER: {code}"\r\n'.encode("ascii") + uel
+    try:
+        with socket.create_connection((settings.get("printer_ip", "").strip(), 9100), timeout=4.0) as sock:
+            sock.sendall(cmd)
+        _last_presence_code = code
+    except OSError as exc:
+        logger.warning("Não foi possível exibir o código do scanner: %s", exc)
+
+
 def snmp_watchdog_loop() -> None:
     global _printer_offline_since
     last_error = ""
     while True:
         try:
             _cleanup_expired_files()
+            maybe_daily_backup()
 
             if not print_lock.locked():
                 snap = _refresh_snapshot()
                 s = db.get_settings()
-                _maybe_send_keep_awake(s)
+                held = resolve_retained(snap)
+                if not held and snap.can_accept_job and snap.status == "idle" and not print_lock.locked():
+                    # Com código ativo, o próprio aviso já mantém a impressora acordada
+                    if s.get("require_scan_presence_code") == "1":
+                        _show_presence_code(s)
+                    else:
+                        _maybe_send_keep_awake(s)
 
                 # Alerta se a impressora ficar offline por mais de 3 minutos
                 if not snap.online:
@@ -148,9 +179,10 @@ def snmp_watchdog_loop() -> None:
                     and snap.online
                     and snap.life_count is not None
                     and snap.status == "idle"
+                    and not retained_jobs()  # folhas do pedido parado não são desvio
                     and not print_lock.locked()  # pedido começou durante a leitura SNMP
                 ):
-                    prev_str = s.get("last_audited_counter", "").strip()
+                    prev_str = db.get_setting("last_audited_counter", "").strip()
                     if not prev_str:
                         db.update_settings({"last_audited_counter": snap.life_count})
                     else:

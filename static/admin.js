@@ -125,6 +125,8 @@ async function loadSettings() {
   document.getElementById("sMaintMode").value = (s.maintenance_mode === "1" || s.machine_mode === "MAINTENANCE") ? "1" : "0";
   document.getElementById("sSupportWa").value = s.support_whatsapp || "";
   document.getElementById("sPixExpire").value = s.pix_expire_minutes || "10";
+  document.getElementById("sMaxPages").value = s.max_pages_per_order || "100";
+  document.getElementById("sMaxInk").value = s.max_ink_coverage_pct || "75";
   document.getElementById("sTgToken").value = s.telegram_bot_token || "";
   document.getElementById("sTgChat").value = s.telegram_chat_id || "";
   toggleGatewayBoxes();
@@ -162,6 +164,8 @@ async function saveSettings() {
     maintenance_mode: document.getElementById("sMaintMode").value,
     support_whatsapp: document.getElementById("sSupportWa").value.trim(),
     pix_expire_minutes: document.getElementById("sPixExpire").value || "10",
+    max_pages_per_order: document.getElementById("sMaxPages").value || "100",
+    max_ink_coverage_pct: document.getElementById("sMaxInk").value || "75",
     telegram_bot_token: document.getElementById("sTgToken").value.trim(),
     telegram_chat_id: document.getElementById("sTgChat").value.trim(),
   };
@@ -339,7 +343,7 @@ async function retryRefund(jobId) {
 
 async function resolveAudit(jobId, action) {
   const question = action === "refund"
-    ? "Devolver o valor TOTAL deste pedido ao cliente via Pix?"
+    ? "Devolver o valor TOTAL deste pedido? Antes, cancele o trabalho na impressora (ou desligue e ligue), senão as folhas podem sair de graça."
     : "Confirmar que o cliente recebeu as folhas? O pedido será encerrado sem estorno.";
   if (!confirm(question)) return;
   const res = await apiAdmin(`/api/admin/jobs/${jobId}/resolve-audit`, {
@@ -378,7 +382,7 @@ async function refreshAll() {
       banners.push(`${s.refund_error_count} estorno(s) aguardando reenvio no Histórico`);
     }
     if (s.pending_audit_count > 0) {
-      banners.push(`${s.pending_audit_count} pedido(s) em auditoria: confira e resolva no Histórico`);
+      banners.push(`${s.pending_audit_count} pedido(s) parados ou em auditoria: confira no Histórico`);
     }
     if (d.weak_pins) {
       banners.push("PIN técnico curto ou PIN da loja padrão: troque em Configurações antes de ativar o Pix real");
@@ -474,7 +478,7 @@ async function refreshAll() {
       const safeId = escHtml(j.id);
       const retryBtn = (j.status === "REFUND_ERROR")
         ? ` <button class="btn danger-btn mini" onclick="retryRefund('${safeId}')">Reenviar</button>`
-        : (j.status === "PENDING_AUDIT")
+        : (j.status === "PENDING_AUDIT" || j.status === "RETAINED")
           ? ` <button class="btn secondary mini" onclick="resolveAudit('${safeId}', 'delivered')">Entregue</button>`
             + ` <button class="btn danger-btn mini" onclick="resolveAudit('${safeId}', 'refund')">Estornar</button>`
           : "";

@@ -583,8 +583,16 @@ async function simularPagamento() {
   err.textContent = "";
   btn.disabled = true; btn.textContent = "Confirmando...";
   try {
-    const res = await fetch(`/api/jobs/${currentJob.id}/pay-mock`, { method: "POST" });
+    // Modo teste: sem o PIN técnico, qualquer pessoa com o link imprimiria de graça
+    let testPin = sessionStorage.getItem("totem_admin_pin") || "";
+    if (!testPin) testPin = (prompt("Modo teste: digite o PIN técnico") || "").trim();
+    const res = await fetch(`/api/jobs/${currentJob.id}/pay-mock`, {
+      method: "POST",
+      headers: { "X-Admin-Pin": testPin },
+    });
     const d = await res.json();
+    if (res.status === 401) sessionStorage.removeItem("totem_admin_pin");
+    else if (res.ok) sessionStorage.setItem("totem_admin_pin", testPin);
     if (!res.ok) throw new Error(d.detail || "Erro ao confirmar pagamento");
     currentJob = d;
     showApprovedImmediate(d.job_type);
@@ -686,6 +694,16 @@ function renderJobStatus(d) {
     priv.classList.remove("hidden");
     btnNew.classList.remove("hidden");
     updateOrderSupportUI(d, true);
+  } else if (d.status === "RETAINED") {
+    updateOrderSupportUI(d, true);
+    vis.innerHTML = ICON_WARN;
+    title.textContent = "A impressora parou";
+    msg.textContent = "Se faltou papel ou a tampa abriu, basta arrumar: suas folhas saem sozinhas. Se não for possível imprimir, devolvemos o valor das que faltarem.";
+  } else if (d.status === "REFUNDING") {
+    updateOrderSupportUI(d, false);
+    vis.innerHTML = '<div class="spinner"></div>';
+    title.textContent = "Devolvendo seu Pix...";
+    msg.textContent = "Estamos devolvendo o valor das folhas que não saíram.";
   } else if (d.status === "LATE_PAYMENT_REFUND") {
     updateOrderSupportUI(d, false);
     vis.innerHTML = '<div class="spinner"></div>';
@@ -772,7 +790,7 @@ async function restoreActiveJobIfAny() {
       openConfig(d);
     } else if (d.status === "AWAITING_PAYMENT") {
       openPixStep(d);
-    } else if (["PAID", "PRINTING", "LATE_PAYMENT_REFUND"].includes(d.status)) {
+    } else if (["PAID", "PRINTING", "RETAINED", "REFUNDING", "LATE_PAYMENT_REFUND"].includes(d.status)) {
       renderJobStatus(d);
       startPolling();
     } else if (["COMPLETED", "REFUNDED", "EXPIRED", "PENDING_AUDIT", "REFUND_ERROR", "FAILED"].includes(d.status)) {

@@ -1,6 +1,6 @@
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 
 import database as db
@@ -8,15 +8,22 @@ from logger import get_logger
 from routers.public import public_job_view
 from services.pix_reconcile import check_payment
 from services.print_worker import _trigger_print_if_unclaimed
+from services.state import require_admin
 
 router = APIRouter()
 logger = get_logger(__name__)
 
 
 @router.post("/api/jobs/{job_id}/pay-mock")
-def pay_mock(job_id: str) -> Dict[str, Any]:
+def pay_mock(
+    job_id: str,
+    request: Request,
+    x_admin_pin: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Pagamento simulado: exige o PIN técnico, senão quem tiver o link imprime de graça."""
     if db.get_setting("pix_mode", "MOCK").upper() != "MOCK":
         raise HTTPException(403, "Simulação bloqueada: gateway em modo real.")
+    require_admin(x_admin_pin, request=request)
     job = db.get_job(job_id)
     if not job:
         raise HTTPException(404, "Pedido não encontrado.")

@@ -8,7 +8,7 @@ import database as db
 from logger import get_logger
 from pix_gateway import PixRefund, get_pix_gateway, refund_with_retry, settings_for_job
 from printer_io import print_pdf_and_audit
-from services.maintenance import cleanup_job_files
+from services.maintenance import cleanup_job_files, trip_circuit_breaker
 from services.state import get_tmp_dir, live_state, resolve_runtime
 
 logger = get_logger(__name__)
@@ -113,6 +113,10 @@ def _execute_print_job(job_id: str) -> None:
         _run_paid_job(job_id)
     except Exception as exc:
         logger.exception("job=%s erro inesperado na execução", job_id)
+        if (db.get_job(job_id) or {}).get("sent_at"):
+            # Já tinha ido para a impressora: o contador decide
+            db.update_job_if_status(job_id, "PRINTING", status="RETAINED", message=f"Erro interno: {exc}")
+            return
         for status in ("PAID", "PRINTING"):
             if db.update_job_if_status(
                 job_id, status, status="PENDING_AUDIT", message=f"Erro interno na execução: {exc}"
@@ -126,6 +130,7 @@ def _execute_print_job(job_id: str) -> None:
 
 
 def _run_paid_job(job_id: str) -> None:
+    from services.retained import hold_job, retained_jobs
     from services.watchdog import _refresh_snapshot
 
     job = db.get_job(job_id)
@@ -154,6 +159,11 @@ def _run_paid_job(job_id: str) -> None:
             print_pdf = tmp_dir / f"{job_id}_print.pdf"
             if not print_pdf.exists():
                 refund_job(job, float(job["amount"]), "MISSING_FILE", "Arquivo ausente antes da impressão")
+                return
+
+            if retained_jobs():
+                # Nada foi enviado: estorno integral imediato, sem misturar com o pedido parado
+                refund_job(job, float(job["amount"]), "PRINTER_HELD", "Impressora parada com outro pedido")
                 return
 
             db.update_job(job_id, status="PRINTING", message="Enviando para a impressora...")
@@ -199,6 +209,7 @@ def _run_paid_job(job_id: str) -> None:
                 duplex_counter_mode=s.get("duplex_counter_mode", "per_face"),
                 on_progress=_on_progress,
                 on_recoverable_alert=_on_recoverable_alert,
+                on_sending=lambda count: db.update_job(job_id, count_before=count, sent_at=db.now_iso()),
             )
 
             if res.count_after is not None:
@@ -214,22 +225,8 @@ def _run_paid_job(job_id: str) -> None:
                     actual_delta=res.actual_delta,
                     message=res.message,
                 )
-            elif res.status == "PENDING_AUDIT":
-                logger.warning("job=%s marcado PENDING_AUDIT: %s", job_id, res.message)
-                db.update_job(
-                    job_id,
-                    status="PENDING_AUDIT",
-                    count_before=res.count_before,
-                    count_after=res.count_after,
-                    actual_delta=res.actual_delta,
-                    message=res.message,
-                )
-                alerts.send_alert(
-                    f"pending_audit_{job_id}",
-                    "🚨 PENDING_AUDIT (possível cabo desconectado)",
-                    f"Pedido #{job_id} ({job['filename']}) — R$ {float(job['amount']):.2f} | {res.message}",
-                    force=True,
-                )
+            elif not res.queue_clear and res.count_before is not None:
+                hold_job(job, res)
             else:
                 refund_amt = calc_proportional_refund(
                     float(job["amount"]), expected_total, res.actual_delta
@@ -258,14 +255,8 @@ def _run_paid_job(job_id: str) -> None:
                         count_after=res.count_after,
                         actual_delta=res.actual_delta,
                     )
-                    if refund.success and "retido na fila" in (res.message or "").lower():
-                        alerts.send_alert(
-                            f"retained_queue_{job_id}",
-                            "⚠️ Possível job retido na memória da impressora",
-                            f"Pedido #{job_id} estornado (R$ {refund_amt:.2f}) após timeout físico. "
-                            "Confira/cancele eventual trabalho retido ao repor papel ou fechar tampa.",
-                            force=True,
-                        )
+                    if refund.success:
+                        trip_circuit_breaker(res.count_after)
         finally:
             cleanup_job_files(job_id)
             live_state["printing_busy"] = False

@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import secrets
 import sqlite3
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from config import DATA_DIR
@@ -43,6 +44,8 @@ DEFAULT_SETTINGS: Dict[str, str] = {
     "allow_flatbed": "0",
     "presence_secret": "",
     "pix_expire_minutes": "10",
+    "max_pages_per_order": "100",
+    "max_ink_coverage_pct": "75",            # 0 = desligado
     "telegram_bot_token": "",
     "telegram_chat_id": "",
 }
@@ -102,7 +105,8 @@ def init_db() -> None:
                 actual_delta INTEGER DEFAULT 0,
                 message TEXT DEFAULT '',
                 pix_mode TEXT DEFAULT '',
-                refund_amount REAL
+                refund_amount REAL,
+                sent_at TEXT
             );
 
             CREATE TABLE IF NOT EXISTS maintenance_logs (
@@ -144,6 +148,8 @@ def init_db() -> None:
             conn.execute("UPDATE jobs SET pix_mode = 'MOCK' WHERE pix_txid LIKE 'MOCK%'")
         if "refund_amount" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN refund_amount REAL")
+        if "sent_at" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN sent_at TEXT")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, updated_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_txid ON jobs(pix_txid)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)")
@@ -218,8 +224,20 @@ def create_job(job: Dict[str, Any]) -> None:
 
 
 def recover_stuck_jobs() -> int:
-    """Marca jobs presos em PAID/PRINTING apos queda do processo como PENDING_AUDIT."""
+    """Trata pedidos interrompidos por queda do processo.
+
+    Já enviado à impressora (sent_at): RETAINED, o contador decide sozinho.
+    Interrompido sem saber se foi enviado: PENDING_AUDIT, uma pessoa decide.
+    """
     with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE jobs SET status = 'RETAINED', updated_at = ?,
+                message = 'Servidor reiniciado durante a impressão — conferindo pelo contador.'
+            WHERE status = 'PRINTING' AND sent_at IS NOT NULL AND count_before IS NOT NULL
+            """,
+            (now_iso(),),
+        )
         cur = conn.execute(
             """
             UPDATE jobs
@@ -239,7 +257,7 @@ def recover_stuck_jobs() -> int:
             UPDATE jobs
             SET status = 'REFUND_ERROR', updated_at = ?,
                 message = message || ' | Reinicio durante o estorno — reenviar pelo painel.'
-            WHERE status = 'LATE_PAYMENT_REFUND'
+            WHERE status IN ('LATE_PAYMENT_REFUND', 'REFUNDING')
             """,
             (now_iso(),),
         )
@@ -356,6 +374,41 @@ def update_job_if_status(job_id: str, expected_status: str, **fields: Any) -> bo
             [*fields.values(), job_id, expected_status],
         )
         return cur.rowcount == 1
+
+
+def count_recent_print_failures(window_minutes: int, limit: int) -> int:
+    """Falhas físicas seguidas (sem nenhum sucesso no meio) desde a última manutenção."""
+    cutoff = (datetime.now() - timedelta(minutes=window_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        row = conn.execute("SELECT MAX(ended_at) AS t FROM maintenance_logs WHERE reason != 'PAGINA_TESTE'").fetchone()
+        rows = conn.execute(
+            """
+            SELECT status FROM jobs
+            WHERE sent_at IS NOT NULL AND sent_at > ?
+              AND status IN ('COMPLETED', 'REFUNDED', 'REFUNDING', 'REFUND_ERROR', 'RETAINED', 'PENDING_AUDIT')
+            ORDER BY sent_at DESC, rowid DESC LIMIT ?
+            """,
+            (max(cutoff, row["t"] or ""), limit),
+        ).fetchall()
+    failures = 0
+    for r in rows:
+        if r["status"] == "COMPLETED":
+            break
+        failures += 1
+    return failures
+
+
+def backup_to(path: Path) -> None:
+    """Cópia íntegra do banco mesmo com o sistema em uso."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    dst = sqlite3.connect(tmp)
+    try:
+        with get_conn() as src:
+            src.backup(dst)
+    finally:
+        dst.close()
+    tmp.replace(path)
 
 
 def job_retained_amount(job: Dict[str, Any]) -> float:
@@ -598,7 +651,7 @@ def get_financial_report(period: str = "month") -> Dict[str, Any]:
         ).fetchone()
 
         pending_aud = conn.execute(
-            f"SELECT COUNT(*) AS cnt FROM jobs WHERE status = 'PENDING_AUDIT' AND {live}"
+            f"SELECT COUNT(*) AS cnt FROM jobs WHERE status IN ('PENDING_AUDIT', 'RETAINED') AND {live}"
         ).fetchone()
 
         w_m, p_m = _where("started_at", "active = 0")

@@ -6,6 +6,7 @@ __pycache__/
 
 # Banco de dados local (contem PINs e tokens de API)
 totem.db
+totem.lock
 totem.db-wal
 totem.db-shm
 data/
