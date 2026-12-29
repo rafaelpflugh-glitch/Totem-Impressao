@@ -90,9 +90,9 @@ async function saveAndPreview() {
   if (res.ok) {
     const now = new Date().toLocaleTimeString("pt-BR");
     document.getElementById("statusMsg").textContent =
-      `Salvo (${payload.width}x${payload.height}) às ${now} — tela_mx611.jpg/.png atualizados!`;
+      `Salvo (${payload.width}x${payload.height}) às ${now} `;
     document.getElementById("previewTitle").textContent =
-      `Preview (${payload.width}×${payload.height})`;
+      `Como vai ficar (${payload.width}×${payload.height})`;
   }
   refreshPreview();
 }

@@ -2,80 +2,53 @@ let currentJob = null;
 let pollTimer = null;
 let blockedPollTimer = null;
 let recalcTimer = null;
+let countdownTimer = null;
 let recalcChain = Promise.resolve(true);
-let publicStatus = { supports_color: false, price_first_page: 0, price_extra_page: 0, price_color_first_page: 0, price_color_extra_page: 0, price_scan_page: 0 };
+let publicStatus = {};
 let deferredInstallPrompt = null;
+let scanMode = "XEROX";
+let uploading = false;
+let currentStep = "";
+let thumbUrl = "";
 const ACTIVE_JOB_KEY = "totem_active_job_id";
-const THEME_KEY = "printfacil_theme";
+const MAX_FILE_MB = 20;
 
-function brl(v) { return "R$ " + Number(v || 0).toFixed(2).replace(".", ","); }
+const $ = (id) => document.getElementById(id);
+const show = (id, on = true) => $(id).classList.toggle("hidden", !on);
+const text = (id, v) => { $(id).textContent = v; };
+const radio = (name) => document.querySelector(`input[name="${name}"]:checked`).value;
+const setRadio = (name, v) => { document.querySelector(`input[name="${name}"][value="${v}"]`).checked = true; };
+const brl = (v) => "R$ " + Number(v || 0).toFixed(2).replace(".", ",");
+const pages = (n) => `${n} ${n === 1 ? "página" : "páginas"}`;
 
-// --- Tema Escuro / Claro (padrão escuro, salvo em localStorage) ---
-function applyTheme(theme) {
-  const isLight = theme === "light";
-  if (isLight) {
-    document.documentElement.setAttribute("data-theme", "light");
-  } else {
-    document.documentElement.removeAttribute("data-theme");
-  }
-  const ico = document.getElementById("themeIcon");
-  if (ico) ico.textContent = isLight ? "🌙" : "☀️";
-  const meta = document.getElementById("metaThemeColor");
-  if (meta) meta.setAttribute("content", isLight ? "#F8FAFC" : "#0B0F14");
-}
-
-function initTheme() {
-  let saved = "dark";
-  try { saved = localStorage.getItem(THEME_KEY) || "dark"; } catch (_) {}
-  applyTheme(saved);
-}
-
-function toggleTheme() {
-  const isLight = document.documentElement.getAttribute("data-theme") === "light";
-  const next = isLight ? "dark" : "light";
-  try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
-  applyTheme(next);
-}
-
-initTheme();
-
-// --- PWA Service Worker & Instalação ---
+// --- Instalação do app ---
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
   });
 }
 
-function isStandaloneMode() {
-  return window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
-}
-
-function isIosSafari() {
-  const ua = navigator.userAgent || "";
-  return /iPhone|iPad|iPod/i.test(ua) && !/CriOS|FxiOS/i.test(ua);
+function canOfferInstall() {
+  const installed = window.matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+  return !installed && !store.get("totem_pwa_dismissed");
 }
 
 window.addEventListener("beforeinstallprompt", (e) => {
   e.preventDefault();
   deferredInstallPrompt = e;
-  if (!isStandaloneMode() && !localStorage.getItem("totem_pwa_dismissed")) {
-    document.getElementById("pwaInstallBar").classList.remove("hidden");
-  }
+  if (canOfferInstall()) show("pwaInstallBar");
 });
-
 window.addEventListener("appinstalled", () => {
   deferredInstallPrompt = null;
-  document.getElementById("pwaInstallBar").classList.add("hidden");
+  show("pwaInstallBar", false);
 });
 
 function initIosInstallHint() {
-  if (isStandaloneMode() || localStorage.getItem("totem_pwa_dismissed")) return;
-  if (isIosSafari()) {
-    document.getElementById("pwaBarText").innerHTML =
-      '<strong>Instalar App no iPhone</strong>Toque em <strong>Compartilhar ↑</strong> → <strong>Adicionar à Tela de Início</strong>';
-    document.getElementById("btnPwaInstall").classList.add("hidden");
-    document.getElementById("pwaInstallBar").classList.remove("hidden");
-  }
+  const ua = navigator.userAgent || "";
+  if (!canOfferInstall() || !/iPhone|iPad|iPod/i.test(ua) || /CriOS|FxiOS/i.test(ua)) return;
+  $("pwaBarText").innerHTML = "<strong>Usa sempre?</strong>Toque em Compartilhar e em Adicionar à Tela de Início.";
+  show("btnPwaInstall", false);
+  show("pwaInstallBar");
 }
 
 async function triggerPwaInstall() {
@@ -83,369 +56,329 @@ async function triggerPwaInstall() {
   deferredInstallPrompt.prompt();
   try { await deferredInstallPrompt.userChoice; } catch (_) {}
   deferredInstallPrompt = null;
-  document.getElementById("pwaInstallBar").classList.add("hidden");
+  show("pwaInstallBar", false);
 }
 
 function dismissPwaBar() {
-  localStorage.setItem("totem_pwa_dismissed", "1");
-  document.getElementById("pwaInstallBar").classList.add("hidden");
+  store.set("totem_pwa_dismissed", "1");
+  show("pwaInstallBar", false);
 }
 
-// --- Persistência de Pedido Mobile (?job= + localStorage) ---
-function persistActiveJob(jobId) {
-  if (!jobId) return;
-  try { localStorage.setItem(ACTIVE_JOB_KEY, jobId); } catch (_) {}
-  try {
-    const u = new URL(window.location.href);
-    u.searchParams.set("job", jobId);
-    u.searchParams.delete("shared");
-    u.searchParams.delete("share_err");
-    window.history.replaceState({}, "", u.toString());
-  } catch (_) {}
+// --- Pedido em andamento: sobrevive a fechar a aba ou ir ao app do banco ---
+function setJobInUrl(jobId) {
+  const u = new URL(location.href);
+  for (const k of ["job", "shared", "share_err"]) u.searchParams.delete(k);
+  if (jobId) u.searchParams.set("job", jobId);
+  history.replaceState({}, "", u);
 }
+function persistActiveJob(jobId) { store.set(ACTIVE_JOB_KEY, jobId); setJobInUrl(jobId); }
+function clearActiveJob() { store.del(ACTIVE_JOB_KEY); setJobInUrl(null); }
+function stopPolling() { clearInterval(pollTimer); pollTimer = null; }
 
-function clearActiveJob() {
-  try { localStorage.removeItem(ACTIVE_JOB_KEY); } catch (_) {}
-  try {
-    const u = new URL(window.location.href);
-    u.searchParams.delete("job");
-    u.searchParams.delete("shared");
-    u.searchParams.delete("share_err");
-    window.history.replaceState({}, "", u.toString());
-  } catch (_) {}
-}
-
-function setStep(num) {
-  for (let i = 1; i <= 3; i++) {
-    const el = document.getElementById("st" + i);
-    if (!el) continue;
-    el.classList.remove("active", "done");
-    if (i < num) el.classList.add("done");
-    else if (i === num) el.classList.add("active");
-  }
-}
-
-function stopBlockedAutoRefresh() {
-  if (blockedPollTimer) {
-    clearInterval(blockedPollTimer);
-    blockedPollTimer = null;
-  }
-}
-
-function ensureBlockedAutoRefresh() {
-  if (!blockedPollTimer) {
-    blockedPollTimer = setInterval(() => {
-      if (!currentJob) loadPublicStatus();
-      else stopBlockedAutoRefresh();
-    }, 5000);
-  }
-}
+// --- Navegação entre telas ---
+const STEPS = { loadingCard: 0, blockedCard: 0, stepUpload: 0, stepScanMore: 1, stepConfig: 1, stepPix: 2, stepStatus: 3 };
 
 function showOnly(id) {
-  if (id !== "blockedCard") stopBlockedAutoRefresh();
-  for (const el of ["blockedCard", "stepUpload", "stepScanMore", "stepConfig", "stepPix", "stepStatus"]) {
-    document.getElementById(el).classList.toggle("hidden", el !== id);
+  if (id === currentStep) return;
+  currentStep = id;
+  for (const el of Object.keys(STEPS)) show(el, el === id);
+  const num = STEPS[id];
+  show("stepper", num > 0);
+  for (let i = 1; i <= 3; i++) {
+    $("st" + i).className = i < num ? "done" : i === num ? "active" : "";
+    $("st" + i).toggleAttribute("aria-current", i === num);
   }
-  if (id === "stepUpload" || id === "stepScanMore" || id === "stepConfig") setStep(1);
-  else if (id === "stepPix") setStep(2);
-  else if (id === "stepStatus") setStep(3);
+  if (id !== "blockedCard") { clearInterval(blockedPollTimer); blockedPollTimer = null; }
+  if (id !== "stepPix") clearInterval(countdownTimer);
+  focusTitle($(id));
 }
 
-function onFilePick(inputId, dzId, titleId, subId, previewId) {
-  const f = document.getElementById(inputId).files[0];
-  const dz = document.getElementById(dzId);
-  const prev = previewId ? document.getElementById(previewId) : null;
-  const icon = previewId ? document.getElementById("dzDocIcon") : null;
-  if (f) {
-    dz.classList.add("has-file");
-    document.getElementById(titleId).textContent = f.name;
-    const kb = Math.max(1, Math.round(f.size / 1024));
-    document.getElementById(subId).textContent =
-      kb > 1024 ? `${(kb / 1024).toFixed(1)} MB • Pronto para enviar` : `${kb} KB • Pronto para enviar`;
-    if (prev && icon) {
-      if (f.type && f.type.startsWith("image/")) {
-        prev.src = URL.createObjectURL(f);
-        prev.classList.remove("hidden");
-        icon.classList.add("hidden");
-      } else {
-        prev.classList.add("hidden");
-        icon.classList.remove("hidden");
-      }
-    }
-  } else {
-    dz.classList.remove("has-file");
-    if (prev && icon) {
-      prev.classList.add("hidden");
-      icon.classList.remove("hidden");
-    }
+// Leva o leitor de tela e a rolagem para o começo da tela nova
+function focusTitle(box) {
+  const h = box.querySelector("h2[tabindex]");
+  if (h && h.offsetParent) h.focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+}
+
+function showError(id, msg) {
+  text(id, msg);
+  if (msg) $(id).scrollIntoView({ block: "nearest" });
+}
+
+// --- Situação do totem ---
+async function loadPublicStatus() {
+  let d;
+  try {
+    const res = await fetch("/api/public/status");
+    if (!res.ok) throw new Error();
+    d = await res.json();
+  } catch (_) {
+    if (!currentJob) showBlocked("Sem conexão com o totem", "Confira o Wi-Fi ou os dados móveis do seu celular.");
+    return;
   }
+  publicStatus = d;
+  text("machineName", d.machine_name);
+  text("priceDoc", `A partir de ${brl(d.price_first_page)}`);
+  text("priceId", brl(d.price_first_page));
+  text("priceCopy", brl(d.price_first_page));
+  text("priceScan", brl(d.price_scan_page));
+  if (currentJob) return;
+  if (d.available) {
+    if (currentStep !== "stepUpload") setTab("home");
+    showOnly("stepUpload");
+  } else if (d.maintenance_mode) {
+    showBlocked("Totem em manutenção", d.reason);
+  } else {
+    showBlocked(/outra impress|outro cliente/i.test(d.reason) ? "Só um instante" : "Totem indisponível agora", d.reason);
+  }
+}
+
+function showBlocked(title, reason) {
+  text("blockedTitle", title);
+  text("blockedReason", reason);
+  showOnly("blockedCard");
+  if (!blockedPollTimer) blockedPollTimer = setInterval(loadPublicStatus, 5000);
 }
 
 function setTab(t) {
-  document.getElementById("tabDoc").classList.toggle("active", t === "doc");
-  document.getElementById("tabId").classList.toggle("active", t === "id");
-  document.getElementById("tabScan").classList.toggle("active", t === "scan");
-  document.getElementById("panelDoc").classList.toggle("hidden", t !== "doc");
-  document.getElementById("panelId").classList.toggle("hidden", t !== "id");
-  document.getElementById("panelScan").classList.toggle("hidden", t !== "scan");
-  document.getElementById("uploadErr").textContent = "";
-  if (t === "scan") updateScanUI();
+  const isScan = t === "XEROX" || t === "SCAN_PDF";
+  if (isScan) scanMode = t;
+  show("panelHome", t === "home");
+  show("panelId", t === "id");
+  show("panelScan", isScan);
+  for (const id of ["homeErr", "idErr", "scanErr"]) text(id, "");
+  if (isScan) updateScanUI();
+  if (currentStep === "stepUpload") focusTitle($("stepUpload"));
 }
 
-function updateScanUI() {
-  const mode = document.getElementById("scanMode").value;
-  const allowFlatbed = Boolean(publicStatus.allow_flatbed);
-  const srcWrap = document.getElementById("scanSourceWrap");
-  const srcEl = document.getElementById("scanSource");
-  if (!allowFlatbed) {
-    srcEl.value = "Feeder";
-    srcWrap.classList.add("hidden");
-  } else {
-    srcWrap.classList.remove("hidden");
-  }
-  const source = allowFlatbed ? srcEl.value : "Feeder";
-  const showColor = (mode === "SCAN_PDF") || Boolean(publicStatus.supports_color);
-  document.getElementById("scanColorWrap").classList.toggle("hidden", !showColor);
-  document.getElementById("scanDuplexWrap").classList.toggle("hidden", source !== "Feeder");
-  document.getElementById("scanPresenceWrap").classList.toggle("hidden", !publicStatus.require_scan_code);
-  if (!allowFlatbed) {
-    document.getElementById("scanTip").textContent =
-      "Coloque folhas A4 soltas e sem grampos no alimentador superior (texto para cima). Para RG/CNH ou plastificados, use a opção RG / CNH.";
-  } else {
-    document.getElementById("scanTip").textContent = (source === "Feeder")
-      ? "Coloque as folhas viradas para cima no alimentador superior e toque em Ler Folha Agora."
-      : "Levante a tampa, coloque a folha virada para baixo no vidro, feche e toque em Ler Folha Agora.";
-  }
-}
-
-async function loadPublicStatus() {
-  try {
-    const res = await fetch("/api/public/status");
-    const d = await res.json();
-    publicStatus = d;
-    document.getElementById("machineName").textContent = d.machine_name;
-    const p1 = brl(d.price_first_page);
-    const p2 = brl(d.price_extra_page);
-    const ps = brl(d.price_scan_page);
-    if (d.supports_color) {
-      const pc1 = brl(d.price_color_first_page);
-      document.getElementById("priceHint").textContent = `P&B ${p1} • Cor ${pc1} • Digitalizar ${ps}`;
-    } else {
-      document.getElementById("priceHint").textContent = `Imprimir ${p1} (+${p2}) • Digitalizar ${ps}`;
-    }
-
-    const b = document.getElementById("statusBadge");
-    if (d.available) {
-      stopBlockedAutoRefresh();
-      b.className = "pill ok";
-      b.innerHTML = d.supports_color
-        ? '<span class="dot"></span>Pronta • Cor'
-        : '<span class="dot"></span>Pronta';
-      if (!currentJob) showOnly("stepUpload");
-    } else {
-      b.className = d.maintenance_mode ? "pill warn" : "pill err";
-      b.innerHTML = d.maintenance_mode
-        ? '<span class="dot"></span>Manutenção'
-        : '<span class="dot"></span>Indisponível';
-      if (!currentJob) {
-        document.getElementById("blockedTitle").textContent = d.maintenance_mode
-          ? "Totem em manutenção"
-          : "Totem indisponível agora";
-        document.getElementById("blockedReason").textContent = d.reason;
-        showOnly("blockedCard");
-        ensureBlockedAutoRefresh();
-      }
-    }
-  } catch (e) {
-    const b = document.getElementById("statusBadge");
-    b.className = "pill err";
-    b.innerHTML = '<span class="dot"></span>Offline';
-  }
-}
-
-async function uploadDoc() {
-  const f = document.getElementById("fileDoc").files[0];
-  const err = document.getElementById("uploadErr");
-  err.textContent = "";
-  if (!f) { err.textContent = "Toque na área pontilhada para escolher um arquivo."; return; }
-  if (/\.(doc|docx|xls|xlsx|ppt|pptx)$/i.test(f.name || "")) {
-    err.textContent = "Envie em PDF ou foto (no Word/Docs, use Salvar como PDF).";
-    return;
-  }
-
-  const btn = document.getElementById("btnUploadDoc");
-  btn.disabled = true; btn.textContent = "Lendo arquivo...";
-  try {
+// --- Envio de arquivos ---
+function postFiles(url, files, onProgress) {
+  return new Promise((resolve, reject) => {
     const fd = new FormData();
-    fd.append("file", f);
-    const res = await fetch("/api/jobs/upload", { method: "POST", body: fd });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.detail || "Erro ao enviar arquivo");
+    for (const [k, f] of Object.entries(files)) fd.append(k, f);
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    xhr.onerror = () => reject(new Error("A conexão caiu durante o envio. Tente de novo."));
+    xhr.onload = () => {
+      let d = {};
+      try { d = JSON.parse(xhr.responseText); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300 && d.id) resolve(d);
+      else reject(new Error(typeof d.detail === "string" ? d.detail : "Não foi possível enviar o arquivo."));
+    };
+    xhr.send(fd);
+  });
+}
+
+function fileProblem(f) {
+  if (/\.(docx?|xlsx?|pptx?|odt)$/i.test(f.name || "")) return "Este tipo não imprime direto. No Word ou Docs, salve como PDF e envie de novo.";
+  if (f.size > MAX_FILE_MB * 1024 * 1024) return `O arquivo passa de ${MAX_FILE_MB} MB. Envie uma versão menor.`;
+  return "";
+}
+
+function setThumb(file) {
+  if (thumbUrl) URL.revokeObjectURL(thumbUrl);
+  thumbUrl = file && /^image\/(jpe?g|png|webp)$/i.test(file.type) ? URL.createObjectURL(file) : "";
+  $("cfgThumb").style.backgroundImage = thumbUrl ? `url("${thumbUrl}")` : "";
+  $("cfgThumb").firstElementChild.classList.toggle("hidden", Boolean(thumbUrl));
+}
+
+// Escolheu, enviou: sem botão intermediário
+async function uploadDoc() {
+  const input = $("fileDoc");
+  const f = input.files[0];
+  if (!f || uploading) return;
+  text("homeErr", "");
+  const problem = fileProblem(f);
+  if (problem) { input.value = ""; showError("homeErr", problem); return; }
+
+  uploading = true;
+  $("tileDoc").classList.add("busy");
+  text("tileDocTitle", "Enviando…");
+  text("tileDocSub", f.name);
+  try {
+    const d = await postFiles("/api/jobs/upload", { file: f }, (p) => {
+      $("uploadBar").style.width = `${Math.round(p * 100)}%`;
+      if (p >= 1) text("tileDocTitle", "Preparando…");
+    });
+    setThumb(f);
     openConfig(d);
   } catch (e) {
-    err.textContent = e.message;
+    showError("homeErr", e.message);
   } finally {
-    btn.disabled = false; btn.textContent = "Continuar";
+    uploading = false;
+    input.value = "";
+    resetDocTile();
   }
+}
+
+function resetDocTile() {
+  $("tileDoc").classList.remove("busy");
+  $("uploadBar").style.width = "0";
+  text("tileDocTitle", "Imprimir arquivo");
+  text("tileDocSub", "PDF, foto, boleto ou comprovante");
+}
+
+function onIdPick(inputId, slotId) {
+  const f = $(inputId).files[0];
+  const slot = $(slotId);
+  text("idErr", "");
+  slot.classList.toggle("has-file", Boolean(f));
+  if (slot.dataset.url) URL.revokeObjectURL(slot.dataset.url);
+  slot.dataset.url = f ? URL.createObjectURL(f) : "";
+  slot.style.backgroundImage = f ? `url("${slot.dataset.url}")` : "";
 }
 
 async function uploadId() {
-  const f1 = document.getElementById("fileFront").files[0];
-  const f2 = document.getElementById("fileBack").files[0];
-  const err = document.getElementById("uploadErr");
-  err.textContent = "";
-  if (!f1 || !f2) { err.textContent = "Selecione a foto da frente e do verso."; return; }
-
-  const btn = document.getElementById("btnUploadId");
-  btn.disabled = true; btn.textContent = "Montando folha A4...";
-  try {
-    const fd = new FormData();
-    fd.append("front", f1);
-    fd.append("back", f2);
-    const res = await fetch("/api/jobs/upload-id", { method: "POST", body: fd });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.detail || "Erro ao montar documento");
+  const front = $("fileFront").files[0];
+  const back = $("fileBack").files[0];
+  text("idErr", "");
+  if (!front || !back) {
+    showError("idErr", !front && !back ? "Adicione a foto da frente e a do verso." : `Falta a foto ${front ? "do verso" : "da frente"}.`);
+    return;
+  }
+  const problem = fileProblem(front) || fileProblem(back);
+  if (problem) { showError("idErr", problem); return; }
+  await withBusy("btnUploadId", "Enviando…", "idErr", async () => {
+    const d = await postFiles("/api/jobs/upload-id", { front, back }, (p) => {
+      text("btnUploadId", p >= 1 ? "Montando a folha…" : `Enviando ${Math.round(p * 100)}%`);
+    });
+    setThumb(front);
     openConfig(d);
+  });
+}
+
+async function withBusy(btnId, label, errId, fn) {
+  const btn = $(btnId);
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = label;
+  text(errId, "");
+  try {
+    await fn();
   } catch (e) {
-    err.textContent = e.message;
+    showError(errId, e instanceof TypeError ? "Sem conexão. Tente de novo." : e.message);
   } finally {
-    btn.disabled = false; btn.textContent = "Montar Frente e Verso";
+    btn.disabled = false;
+    btn.textContent = old;
   }
 }
 
-async function runScan(append) {
-  const mode = document.getElementById("scanMode").value;
-  const allowFlatbed = Boolean(publicStatus.allow_flatbed);
-  const source = !allowFlatbed ? "Feeder" : (append ? "Platen" : document.getElementById("scanSource").value);
-  const allowColor = (mode === "SCAN_PDF") || Boolean(publicStatus.supports_color);
-  const color = allowColor ? document.getElementById("scanColor").value : "Grayscale8";
-  const adf_duplex = (source === "Feeder") && document.getElementById("scanAdfDuplex").checked;
-  const presence_code = (document.getElementById("scanPresenceCode")?.value || "").trim();
+async function postJson(url, body, headers = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: Object.assign(body ? { "Content-Type": "application/json" } : {}, headers),
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(typeof d.detail === "string" ? d.detail : "Algo deu errado. Tente de novo.");
+    err.status = res.status;
+    throw err;
+  }
+  return d;
+}
 
-  const btn = document.getElementById(append ? "btnScanAdd" : "btnStartScan");
-  const err = document.getElementById(append ? "scanMoreErr" : "uploadErr");
-  const oldTxt = btn.textContent;
-  err.textContent = "";
+// --- Cópia e digitalização ---
+function scanSource() { return publicStatus.allow_flatbed ? radio("scanSource") : "Feeder"; }
+
+function updateScanUI() {
+  const feeder = scanSource() === "Feeder";
+  text("scanTitle", scanMode === "SCAN_PDF" ? "Digitalizar para o celular" : "Tirar cópia");
+  show("scanSourceWrap", Boolean(publicStatus.allow_flatbed));
+  show("scanColorWrap", scanMode === "SCAN_PDF" || Boolean(publicStatus.supports_color));
+  show("scanDuplexWrap", feeder);
+  show("scanPresenceWrap", Boolean(publicStatus.require_scan_code));
+  text("scanTip", feeder
+    ? "Coloque as folhas na entrada de cima da máquina, com o texto para cima, sem grampos."
+    : "Levante a tampa, coloque a folha no vidro com o texto para baixo e feche.");
+}
+
+async function runScan(append) {
+  const source = append ? "Platen" : scanSource();
+  const allowColor = scanMode === "SCAN_PDF" || Boolean(publicStatus.supports_color);
+  const presence_code = $("scanPresenceCode").value.trim();
+  const errId = append ? "scanMoreErr" : "scanErr";
   if (!append && publicStatus.require_scan_code && presence_code.length !== 4) {
-    err.textContent = "Digite o código de 4 dígitos exibido na tela do totem.";
+    showError(errId, "Digite o código de 4 dígitos que aparece na tela da máquina.");
     return;
   }
-  btn.disabled = true;
-  btn.textContent = "Escaneando na máquina...";
-
-  try {
-    const res = await fetch("/api/jobs/scan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        mode, source, color, adf_duplex, presence_code,
-        job_id: append && currentJob ? currentJob.id : null,
-      }),
+  await withBusy(append ? "btnScanAdd" : "btnStartScan", "Lendo a folha…", errId, async () => {
+    const d = await postJson("/api/jobs/scan", {
+      mode: scanMode, source, presence_code,
+      color: allowColor ? radio("scanColor") : "Grayscale8",
+      adf_duplex: source === "Feeder" && $("scanAdfDuplex").checked,
+      job_id: append && currentJob ? currentJob.id : null,
     });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.detail || "Falha ao escanear");
+    setThumb(null);
     currentJob = d;
     persistActiveJob(d.id);
-
     if (source === "Platen") {
-      const p = d.orig_pages;
-      document.getElementById("scanMoreInfo").textContent =
-        `${p} ${p === 1 ? "página" : "páginas"} (${brl(d.amount)})`;
+      text("scanMoreInfo", `${pages(d.orig_pages)} ${d.orig_pages === 1 ? "lida" : "lidas"} · ${brl(d.amount)}`);
       showOnly("stepScanMore");
     } else {
       openConfig(d);
     }
-  } catch (e) {
-    err.textContent = e.message;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = oldTxt;
-  }
+  });
 }
 
 function finishScanToConfig() { if (currentJob) openConfig(currentJob); }
 
-function updateColorButtonsUI(mode) {
-  const norm = (mode === "color" && publicStatus.supports_color) ? "color" : "bw";
-  document.getElementById("cfgColorMode").value = norm;
-  const bBw = document.getElementById("btnColorBw");
-  const bRgb = document.getElementById("btnColorRgb");
-  bBw.classList.toggle("active", norm === "bw");
-  bRgb.classList.toggle("active-color", norm === "color");
-  bRgb.classList.toggle("active", false);
-}
-
-function setColorMode(mode) {
-  updateColorButtonsUI(mode);
-  recalcQuote();
-}
-
+// --- Conferir o pedido ---
 function openConfig(job) {
   currentJob = job;
   persistActiveJob(job.id);
-  const isScanOnly = job.job_type === "SCAN_PDF";
-  document.getElementById("cfgFilename").textContent = job.filename;
-  document.getElementById("cfgOrigInfo").textContent =
-    `${job.orig_pages} ${job.orig_pages === 1 ? "página detectada" : "páginas detectadas"}`;
-  document.getElementById("cfgRange").value = job.page_range || "";
-  document.getElementById("cfgCopies").value = job.copies || 1;
-  document.getElementById("cfgCopiesDisp").textContent = job.copies || 1;
-  document.getElementById("cfgDuplex").checked = Boolean(job.duplex);
+  const scanOnly = job.job_type === "SCAN_PDF";
+  const color = !scanOnly && Boolean(publicStatus.supports_color);
+  text("cfgFilename", job.filename);
+  text("cfgOrigInfo", pages(job.orig_pages));
+  $("cfgRange").value = job.page_range || "";
+  setRadio("cfgPages", job.page_range ? "some" : "all");
+  show("rangeInputWrap", Boolean(job.page_range));
+  $("cfgCopies").value = job.copies || 1;
+  text("cfgCopiesDisp", job.copies || 1);
+  $("cfgDuplex").checked = Boolean(job.duplex);
+  text("cfgErr", "");
 
-  const lowWarn = document.getElementById("cfgLowResWarn");
-  if (job.low_res_warning) {
-    lowWarn.textContent = "⚠️ " + job.low_res_warning;
-    lowWarn.classList.remove("hidden");
-  } else {
-    lowWarn.classList.add("hidden");
+  text("cfgLowResWarn", job.low_res_warning || "");
+  show("cfgLowResWarn", Boolean(job.low_res_warning));
+  show("colorModeWrap", color);
+  if (color) {
+    text("lblPriceBw", `a partir de ${brl(publicStatus.price_first_page)}`);
+    text("lblPriceColor", `a partir de ${brl(publicStatus.price_color_first_page)}`);
   }
-
-  const showColorChoice = !isScanOnly && Boolean(publicStatus.supports_color);
-  document.getElementById("colorModeWrap").classList.toggle("hidden", !showColorChoice);
-  if (showColorChoice) {
-    document.getElementById("lblPriceBw").textContent =
-      `${brl(publicStatus.price_first_page)} (+${brl(publicStatus.price_extra_page)})`;
-    document.getElementById("lblPriceColor").textContent =
-      `${brl(publicStatus.price_color_first_page)} (+${brl(publicStatus.price_color_extra_page)})`;
-    updateColorButtonsUI(job.color_mode || "color");
-  } else {
-    updateColorButtonsUI("bw");
-  }
-
-  document.getElementById("cfgPrintOptions").classList.toggle("hidden", isScanOnly);
-  document.getElementById("rangeWrap").classList.toggle("hidden", isScanOnly || job.orig_pages <= 1);
-  document.getElementById("duplexWrap").classList.toggle("hidden", isScanOnly || job.orig_pages <= 1);
-  document.getElementById("cfgTotalLabel").textContent = isScanOnly ? "PDF Digital" : "Total a imprimir";
-  document.getElementById("btnPix").textContent = isScanOnly ? "Pagar Pix e Baixar PDF" : "Pagar Pix e Imprimir";
-
+  setRadio("cfgColor", color ? job.color_mode || "color" : "bw");
+  show("cfgPrintOptions", !scanOnly);
+  show("rangeWrap", job.orig_pages > 1);
+  show("duplexWrap", job.orig_pages > 1);
   updateQuoteUI(job);
   showOnly("stepConfig");
 }
 
+function onPagesChoice() {
+  const some = radio("cfgPages") === "some";
+  show("rangeInputWrap", some);
+  if (some) $("cfgRange").focus();
+  else if ($("cfgRange").value) { $("cfgRange").value = ""; recalcQuote(); }
+}
+
 function stepCopies(delta) {
-  const inp = document.getElementById("cfgCopies");
-  const next = Math.max(1, Math.min(50, (parseInt(inp.value, 10) || 1) + delta));
-  inp.value = next;
-  document.getElementById("cfgCopiesDisp").textContent = next;
-  recalcQuote();
+  const next = Math.max(1, Math.min(50, (parseInt($("cfgCopies").value, 10) || 1) + delta));
+  $("cfgCopies").value = next;
+  text("cfgCopiesDisp", next);
+  debouncedRecalc();
 }
 
 function debouncedRecalc() {
   clearTimeout(recalcTimer);
-  recalcTimer = setTimeout(recalcQuote, 350);
+  recalcTimer = setTimeout(recalcQuote, 300);
 }
 
 function updateQuoteUI(job) {
   currentJob = job;
-  const tot = job.total_billable_pages;
-  if (job.job_type === "SCAN_PDF") {
-    document.getElementById("cfgPagesInfo").textContent = `${tot} ${tot === 1 ? "página" : "páginas"}`;
-  } else {
-    const modeTag = (job.color_mode === "color") ? " • Colorido" : (publicStatus.supports_color ? " • P&B" : "");
-    document.getElementById("cfgPagesInfo").textContent =
-      `${tot} ${tot === 1 ? "página" : "páginas"} (${job.selected_pages} × ${job.copies})${modeTag}`;
-  }
-  document.getElementById("cfgAmount").textContent = brl(job.amount);
+  const copies = job.job_type !== "SCAN_PDF" && job.copies > 1 ? ` × ${job.copies} cópias` : "";
+  text("cfgPagesInfo", pages(copies ? job.selected_pages : job.total_billable_pages) + copies);
+  text("cfgAmount", brl(job.amount));
 }
 
 // Em fila: a última escolha do cliente é sempre a última a chegar no servidor
@@ -458,370 +391,255 @@ function recalcQuote() {
 
 async function sendQuote() {
   if (!currentJob || currentJob.job_type === "SCAN_PDF") return true;
-  const err = document.getElementById("cfgErr");
-  err.textContent = "";
-  const body = {
-    page_range: document.getElementById("cfgRange").value.trim(),
-    copies: parseInt(document.getElementById("cfgCopies").value, 10) || 1,
-    duplex: document.getElementById("cfgDuplex").checked,
-    color_mode: document.getElementById("cfgColorMode").value || "bw",
-  };
+  text("cfgErr", "");
   try {
-    const res = await fetch(`/api/jobs/${currentJob.id}/configure`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const d = await res.json();
-    if (!res.ok) {
-      err.textContent = d.detail || "Configuração inválida";
-      return false;
-    }
-    updateQuoteUI(d);
+    updateQuoteUI(await postJson(`/api/jobs/${currentJob.id}/configure`, {
+      page_range: $("cfgRange").value.trim(),
+      copies: parseInt($("cfgCopies").value, 10) || 1,
+      duplex: $("cfgDuplex").checked,
+      color_mode: radio("cfgColor"),
+    }));
     return true;
-  } catch (_) {
-    err.textContent = "Falha de rede ao recalcular. Tente novamente.";
+  } catch (e) {
+    showError("cfgErr", e instanceof TypeError ? "Sem conexão. Tente de novo." : e.message);
     return false;
   }
+}
+
+// --- Pagamento ---
+async function gerarPix() {
+  if (!currentJob) return;
+  if (radio("cfgPages") === "some" && !$("cfgRange").value.trim()) {
+    showError("cfgErr", "Escreva quais páginas quer imprimir ou escolha “Todas”.");
+    return;
+  }
+  await withBusy("btnPix", "Gerando o Pix…", "cfgErr", async () => {
+    // Garante que páginas, cópias e cor da tela são as que serão cobradas
+    if (!(await recalcQuote())) throw new Error($("cfgErr").textContent);
+    openPixStep(await postJson(`/api/jobs/${currentJob.id}/pix`));
+  });
 }
 
 function openPixStep(d) {
   currentJob = d;
   persistActiveJob(d.id);
-  document.getElementById("pixAmount").textContent = brl(d.amount);
-  document.getElementById("pixCode").textContent = d.pix_code || "";
-  document.getElementById("pixQrSvg").innerHTML = d.pix_qr_svg || "";
-
+  text("pixAmount", brl(d.amount));
+  text("pixCode", d.pix_code || "");
+  text("pixErr", "");
+  $("pixQrSvg").innerHTML = d.pix_qr_svg || "";
+  $("pixQrBox").open = window.innerWidth >= 700; // no computador, ler o QR é mais fácil que colar
   const isMock = (d.pix_mode || "").toUpperCase() === "MOCK";
-  const mockBtn = document.getElementById("btnMockPay");
-  mockBtn.classList.toggle("hidden", !isMock);
-  mockBtn.disabled = false;
-  mockBtn.textContent = "Simular Pagamento (Modo Teste)";
-  document.getElementById("pixWaitText").textContent = isMock
-    ? "Modo Teste ativo — use o botão azul acima."
-    : "Assim que o banco confirmar, libera na hora!";
-
+  show("btnMockPay", isMock);
+  text("pixWaitText", isMock ? "Modo teste: nenhum dinheiro é cobrado." : "Assim que o banco confirmar, começa sozinho.");
   showOnly("stepPix");
+  startCountdown(Number(d.pix_expires_in));
   startPolling();
 }
 
-async function gerarPix() {
-  if (!currentJob) return;
-  const btn = document.getElementById("btnPix");
-  const err = document.getElementById("cfgErr");
-  const oldTxt = btn.textContent;
-  err.textContent = "";
-  btn.disabled = true; btn.textContent = "Gerando Pix...";
-  try {
-    // Garante que páginas, cópias e cor da tela são as que serão cobradas
-    if (!(await recalcQuote())) return;
-    const res = await fetch(`/api/jobs/${currentJob.id}/pix`, { method: "POST" });
-    const d = await res.json();
-    if (!res.ok) throw new Error(d.detail || "Não foi possível gerar o Pix");
-    openPixStep(d);
-  } catch (e) {
-    err.textContent = e.message;
-  } finally {
-    btn.disabled = false; btn.textContent = oldTxt;
-  }
+function startCountdown(seconds) {
+  clearInterval(countdownTimer);
+  const end = Date.now() + seconds * 1000;
+  const tick = () => {
+    const left = Math.max(0, Math.round((end - Date.now()) / 1000));
+    text("pixCountdown", left ? `Vale por ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : "Conferindo com o banco…");
+  };
+  if (!(seconds >= 0)) { text("pixCountdown", ""); return; }
+  tick();
+  countdownTimer = setInterval(tick, 1000);
 }
 
 function fallbackCopyText(txt) {
   const ta = document.createElement("textarea");
   ta.value = txt;
-  ta.setAttribute("readonly", "");
-  ta.style.position = "fixed";
-  ta.style.top = "-9999px";
+  ta.readOnly = true;
+  ta.style.cssText = "position:fixed;top:-9999px";
   document.body.appendChild(ta);
-  ta.focus();
   ta.select();
   let ok = false;
-  try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+  try { ok = document.execCommand("copy"); } catch (_) {}
   ta.remove();
   return ok;
 }
 
 async function copyPix() {
-  const txt = (document.getElementById("pixCode").textContent || "").trim();
-  const btn = document.getElementById("btnCopyPix");
+  const txt = $("pixCode").textContent.trim();
   if (!txt) return;
   let copied = false;
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(txt);
-      copied = true;
-    }
-  } catch (_) {}
-  if (!copied) copied = fallbackCopyText(txt);
+  try { await navigator.clipboard.writeText(txt); copied = true; } catch (_) { copied = fallbackCopyText(txt); }
   if (copied) {
-    btn.textContent = "Código Pix copiado ✓";
-    setTimeout(() => btn.textContent = "Copiar código Pix", 3000);
+    text("btnCopyPix", "Copiado ✓ Agora abra o app do banco");
+    setTimeout(() => text("btnCopyPix", "Copiar código Pix"), 6000);
   } else {
-    alert("Selecione e copie o código Pix exibido na tela.");
+    $("pixQrBox").open = true;
+    showError("pixErr", "O celular não deixou copiar. Segure o dedo sobre o código abaixo e copie.");
   }
 }
 
-function showApprovedImmediate(jobType) {
-  showOnly("stepStatus");
-  document.getElementById("stVisual").innerHTML = '<div class="spinner"></div>';
-  document.getElementById("stTitle").textContent = (jobType === "SCAN_PDF")
-    ? "Pagamento aprovado — preparando seu PDF..."
-    : "Pagamento aprovado — preparando impressão...";
-  document.getElementById("stMsg").textContent = (jobType === "SCAN_PDF")
-    ? "Preparando o download do seu PDF digital."
-    : "Enviando documento para a impressora. Aguarde na bandeja!";
-  document.getElementById("btnDownloadPdf").classList.add("hidden");
-  document.getElementById("stPrivacy").classList.add("hidden");
-  document.getElementById("stOrderCode").classList.add("hidden");
-  document.getElementById("btnSupportWa").classList.add("hidden");
-  document.getElementById("btnNewPrint").classList.add("hidden");
+function cancelPix() {
+  if (confirm("Cancelar o pedido? Se você já pagou, não cancele: espere a confirmação nesta tela.")) resetFlow();
 }
 
 async function simularPagamento() {
-  const btn = document.getElementById("btnMockPay");
-  const err = document.getElementById("pixErr");
-  err.textContent = "";
-  btn.disabled = true; btn.textContent = "Confirmando...";
+  const btn = $("btnMockPay");
+  btn.disabled = true;
+  text("pixErr", "");
   try {
     // Modo teste: sem o PIN técnico, qualquer pessoa com o link imprimiria de graça
-    let testPin = sessionStorage.getItem("totem_admin_pin") || "";
-    if (!testPin) testPin = (prompt("Modo teste: digite o PIN técnico") || "").trim();
-    const res = await fetch(`/api/jobs/${currentJob.id}/pay-mock`, {
-      method: "POST",
-      headers: { "X-Admin-Pin": testPin },
-    });
-    const d = await res.json();
-    if (res.status === 401) sessionStorage.removeItem("totem_admin_pin");
-    else if (res.ok) sessionStorage.setItem("totem_admin_pin", testPin);
-    if (!res.ok) throw new Error(d.detail || "Erro ao confirmar pagamento");
+    const pin = sessionStorage.getItem("totem_admin_pin") || (prompt("Modo teste: digite o PIN técnico") || "").trim();
+    const d = await postJson(`/api/jobs/${currentJob.id}/pay-mock`, null, { "X-Admin-Pin": pin });
+    sessionStorage.setItem("totem_admin_pin", pin);
     currentJob = d;
-    showApprovedImmediate(d.job_type);
+    renderJobStatus(Object.assign({}, d, { status: "PAID" }));
     startPolling();
   } catch (e) {
-    err.textContent = e.message;
-    btn.disabled = false; btn.textContent = "Simular Pagamento (Modo Teste)";
+    if (e.status === 401) sessionStorage.removeItem("totem_admin_pin");
+    showError("pixErr", e.message);
+  } finally {
+    btn.disabled = false;
   }
 }
 
-const ICON_OK = `<svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.2" style="margin-bottom:10px;"><circle cx="12" cy="12" r="10"/><polyline points="8 12.5 11 15.5 16.5 9.5"/></svg>`;
-const ICON_WARN = `<svg width="54" height="54" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="2.2" style="margin-bottom:10px;"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
+// --- Acompanhamento ---
+const VISUALS = {
+  work: '<div class="printer" aria-hidden="true"><b></b><u></u></div>',
+  ok: '<svg class="i big t-ok" aria-hidden="true"><use href="#i-ok"/></svg>',
+  warn: '<svg class="i big t-warn" aria-hidden="true"><use href="#i-warn"/></svg>',
+};
 
-function buildWhatsappHelpUrl(rawSupport, shortCode) {
-  const val = (rawSupport || "").trim();
-  if (!val) return "";
-  const machine = publicStatus.machine_name || "PrintFácil";
-  const text = encodeURIComponent(`Olá! Preciso de ajuda com o pedido #${shortCode} no ${machine}.`);
-  if (/^https?:\/\//i.test(val)) {
-    return val + (val.includes("?") ? "&" : "?") + "text=" + text;
-  }
-  const digits = val.replace(/\D/g, "");
-  if (!digits) return "";
-  const phone = digits.length <= 11 ? ("55" + digits) : digits;
-  return `https://wa.me/${phone}?text=${text}`;
-}
-
-function updateOrderSupportUI(job, isTerminal) {
-  const codeEl = document.getElementById("stOrderCode");
-  const waBtn = document.getElementById("btnSupportWa");
-  const shortCode = String((job && job.id) || "").slice(0, 4).toUpperCase();
-  if (isTerminal && shortCode) {
-    codeEl.textContent = `Código do pedido: #${shortCode}`;
-    codeEl.classList.remove("hidden");
-    const waUrl = buildWhatsappHelpUrl(publicStatus.support_whatsapp, shortCode);
-    if (waUrl) {
-      waBtn.href = waUrl;
-      waBtn.classList.remove("hidden");
-    } else {
-      waBtn.classList.add("hidden");
-    }
-  } else {
-    codeEl.classList.add("hidden");
-    waBtn.classList.add("hidden");
+// done = acabou: para de consultar e libera outro pedido
+function describeStatus(d) {
+  const scan = d.job_type === "SCAN_PDF";
+  const live = (d.message || "").trim();
+  switch (d.status) {
+    case "PAID":
+      return { icon: "work", title: "Pagamento confirmado", msg: scan ? "Preparando o seu PDF." : "Já vai começar a imprimir." };
+    case "PRINTING":
+      if (/tampa|gaveta|sem papel|bandeja|recupera/i.test(live)) return { icon: "warn", title: "Atenção na impressora", msg: live };
+      return scan
+        ? { icon: "work", title: "Gerando o seu PDF", msg: "Só um instante." }
+        : { icon: "work", title: "Imprimindo", msg: live || "Aguarde ao lado da máquina." };
+    case "COMPLETED":
+      return scan
+        ? { icon: "ok", done: true, download: true, title: "PDF pronto!", msg: "Baixe agora. O arquivo se apaga em 15 minutos." }
+        : { icon: "ok", done: true, title: "Impressão concluída!", msg: "Retire suas folhas. Se usou o scanner, pegue também o original." };
+    case "REFUNDED":
+      return { icon: "warn", done: true, title: "Pix devolvido", msg: live || "Houve um problema na impressora e devolvemos o seu dinheiro." };
+    case "RETAINED":
+      return { icon: "warn", help: true, title: "A impressora parou", msg: "Se faltou papel ou a tampa abriu, é só arrumar: suas folhas saem sozinhas. Se não der para imprimir, devolvemos o valor das que faltarem." };
+    case "REFUNDING":
+      return { icon: "work", title: "Devolvendo o seu Pix", msg: "Estamos devolvendo o valor das folhas que não saíram." };
+    case "LATE_PAYMENT_REFUND":
+      return { icon: "work", title: "Devolvendo o seu Pix", msg: "O pagamento chegou depois do prazo. Estamos devolvendo o valor." };
+    case "EXPIRED":
+      return { icon: "warn", done: true, title: "O prazo do Pix acabou", msg: "Se você pagou, o dinheiro volta sozinho. O arquivo foi apagado." };
+    case "PENDING_AUDIT":
+      return { icon: "warn", done: true, title: "Estamos conferindo", msg: "Não conseguimos confirmar se tudo saiu. Se faltou folha, informe o código abaixo." };
+    case "REFUND_ERROR":
+    case "FAILED":
+      return { icon: "warn", done: true, title: "Vamos devolver o seu Pix", msg: "A impressão falhou e a devolução está na fila do banco. Não precisa fazer nada." };
+    default:
+      return null;
   }
 }
 
 function renderJobStatus(d) {
+  const v = describeStatus(d);
+  if (!v) return false;
+  const changed = $("stTitle").textContent !== v.title || currentStep !== "stepStatus";
   showOnly("stepStatus");
-  const vis = document.getElementById("stVisual");
-  const title = document.getElementById("stTitle");
-  const msg = document.getElementById("stMsg");
-  const priv = document.getElementById("stPrivacy");
-  const btnNew = document.getElementById("btnNewPrint");
-  const btnDl = document.getElementById("btnDownloadPdf");
-
-  if (d.status === "PAID" || d.status === "PRINTING") {
-    updateOrderSupportUI(d, false);
-    const liveMsg = (d.message || "").trim();
-    const isWaitAlert = /tampa|gaveta|sem papel|bandeja|recupera/i.test(liveMsg);
-    vis.innerHTML = isWaitAlert ? ICON_WARN : '<div class="spinner"></div>';
-    if (isWaitAlert) {
-      title.textContent = "Atenção na impressora";
-      msg.textContent = liveMsg;
-    } else {
-      title.textContent = d.status === "PAID"
-        ? (d.job_type === "SCAN_PDF" ? "Pagamento aprovado — preparando seu PDF..." : "Pagamento aprovado — preparando impressão...")
-        : (d.job_type === "SCAN_PDF" ? "Gerando seu PDF..." : "Imprimindo agora...");
-      msg.textContent = (d.status === "PRINTING" && liveMsg)
-        ? liveMsg
-        : (d.job_type === "SCAN_PDF"
-          ? "Pagamento confirmado! Preparando o arquivo."
-          : "Pagamento aprovado! Retire suas folhas na bandeja assim que sair.");
-    }
-  } else if (d.status === "COMPLETED") {
-    if (pollTimer) clearInterval(pollTimer);
-    clearActiveJob();
-    vis.innerHTML = ICON_OK;
-    if (d.job_type === "SCAN_PDF") {
-      title.textContent = "PDF pronto!";
-      msg.textContent = "Toque abaixo para baixar. O arquivo se apaga sozinho em 15 minutos.";
-      const tok = encodeURIComponent(d.download_token || "");
-      btnDl.href = `/api/jobs/${d.id}/download?token=${tok}`;
-      btnDl.classList.remove("hidden");
-    } else {
-      title.textContent = "Impressão concluída!";
-      msg.textContent = "Pode retirar suas folhas. Se usou o scanner, lembre-se do seu original!";
-      btnDl.classList.add("hidden");
-    }
-    priv.classList.remove("hidden");
-    btnNew.classList.remove("hidden");
-    updateOrderSupportUI(d, true);
-  } else if (d.status === "REFUNDED") {
-    if (pollTimer) clearInterval(pollTimer);
-    clearActiveJob();
-    vis.innerHTML = ICON_WARN;
-    title.textContent = "Pix devolvido";
-    msg.textContent = d.message || "Detectamos um problema na impressora e estornamos automaticamente.";
-    priv.classList.remove("hidden");
-    btnNew.classList.remove("hidden");
-    updateOrderSupportUI(d, true);
-  } else if (d.status === "RETAINED") {
-    updateOrderSupportUI(d, true);
-    vis.innerHTML = ICON_WARN;
-    title.textContent = "A impressora parou";
-    msg.textContent = "Se faltou papel ou a tampa abriu, basta arrumar: suas folhas saem sozinhas. Se não for possível imprimir, devolvemos o valor das que faltarem.";
-  } else if (d.status === "REFUNDING") {
-    updateOrderSupportUI(d, false);
-    vis.innerHTML = '<div class="spinner"></div>';
-    title.textContent = "Devolvendo seu Pix...";
-    msg.textContent = "Estamos devolvendo o valor das folhas que não saíram.";
-  } else if (d.status === "LATE_PAYMENT_REFUND") {
-    updateOrderSupportUI(d, false);
-    vis.innerHTML = '<div class="spinner"></div>';
-    title.textContent = "Devolvendo seu Pix...";
-    msg.textContent = "O pagamento chegou depois do prazo. Estamos devolvendo o valor.";
-  } else if (d.status === "EXPIRED") {
-    if (pollTimer) clearInterval(pollTimer);
-    clearActiveJob();
-    vis.innerHTML = ICON_WARN;
-    title.textContent = "Pix expirado";
-    msg.textContent = "O prazo para pagamento encerrou e o arquivo foi apagado por segurança. Se pagou após o prazo, o estorno é automático.";
-    priv.classList.remove("hidden");
-    btnNew.classList.remove("hidden");
-    updateOrderSupportUI(d, true);
-  } else if (d.status === "PENDING_AUDIT") {
-    if (pollTimer) clearInterval(pollTimer);
-    clearActiveJob();
-    vis.innerHTML = ICON_WARN;
-    title.textContent = "Verificação técnica em andamento";
-    msg.textContent = `Não conseguimos confirmar o pedido #${String(d.id || "").slice(0, 4).toUpperCase()}. Se sua folha não saiu, informe este código ao suporte.`;
-    priv.classList.remove("hidden");
-    btnNew.classList.remove("hidden");
-    updateOrderSupportUI(d, true);
-  } else if (d.status === "REFUND_ERROR" || d.status === "FAILED") {
-    if (pollTimer) clearInterval(pollTimer);
-    clearActiveJob();
-    vis.innerHTML = ICON_WARN;
-    title.textContent = "Estorno enviado ao suporte";
-    msg.textContent = `O pedido #${String(d.id || "").slice(0, 4).toUpperCase()} falhou na impressão e já foi sinalizado para devolução.`;
-    priv.classList.remove("hidden");
-    btnNew.classList.remove("hidden");
-    updateOrderSupportUI(d, true);
+  if (changed) {
+    $("stVisual").innerHTML = VISUALS[v.icon];
+    text("stTitle", v.title);
+    if (v.done && navigator.vibrate && navigator.userActivation?.hasBeenActive) navigator.vibrate(v.icon === "ok" ? 200 : [150, 100, 150]);
   }
+  if ($("stMsg").textContent !== v.msg) text("stMsg", v.msg);
+
+  const code = String(d.id || "").slice(0, 4).toUpperCase();
+  const help = v.done || v.help;
+  const wa = help ? buildWhatsappHelpUrl(publicStatus.support_whatsapp, code) : "";
+  text("stOrderCode", `Código do pedido: ${code}`);
+  show("stOrderCode", Boolean(help));
+  show("btnSupportWa", Boolean(wa));
+  if (wa) $("btnSupportWa").href = wa;
+  show("btnDownloadPdf", Boolean(v.download));
+  if (v.download) $("btnDownloadPdf").href = `/api/jobs/${d.id}/download?token=${encodeURIComponent(d.download_token || "")}`;
+  show("btnNewPrint", Boolean(v.done));
+  if (v.done) { stopPolling(); clearActiveJob(); }
+  return true;
+}
+
+function buildWhatsappHelpUrl(rawSupport, code) {
+  const val = (rawSupport || "").trim();
+  if (!val) return "";
+  const msg = encodeURIComponent(`Olá! Preciso de ajuda com o pedido ${code} no ${publicStatus.machine_name || "PrintFácil"}.`);
+  if (/^https?:\/\//i.test(val)) return val + (val.includes("?") ? "&" : "?") + "text=" + msg;
+  const digits = val.replace(/\D/g, "");
+  return digits ? `https://wa.me/${digits.length <= 11 ? "55" + digits : digits}?text=${msg}` : "";
 }
 
 function startPolling() {
-  if (pollTimer) clearInterval(pollTimer);
+  stopPolling();
   let inFlight = false;
   const check = async () => {
     if (!currentJob || inFlight) return;
     inFlight = true;
-    const ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
-    const abortId = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+    const id = currentJob.id;
+    const ctrl = new AbortController();
+    const abortId = setTimeout(() => ctrl.abort(), 8000);
     try {
-      const res = await fetch(`/api/jobs/${currentJob.id}`, ctrl ? { signal: ctrl.signal } : undefined);
+      const res = await fetch(`/api/jobs/${id}`, { signal: ctrl.signal });
       if (!res.ok) return;
       const d = await res.json();
+      if (!currentJob || currentJob.id !== id) return; // cancelou enquanto a resposta vinha
       currentJob = d;
-      if (d.status === "AWAITING_PAYMENT") return;
-      renderJobStatus(d);
+      if (d.status !== "AWAITING_PAYMENT") renderJobStatus(d);
     } catch (_) {
-      // Oscilação temporária de rede no celular — tenta novamente no próximo ciclo
+      // Oscilação de rede no celular: tenta no próximo ciclo
     } finally {
-      if (abortId) clearTimeout(abortId);
+      clearTimeout(abortId);
       inFlight = false;
     }
   };
-  check();
   pollTimer = setInterval(check, 1500);
+  check();
 }
+// Voltou do app do banco: confere na hora, sem esperar o próximo ciclo
+document.addEventListener("visibilitychange", () => { if (!document.hidden && pollTimer) startPolling(); });
 
 async function restoreActiveJobIfAny() {
-  const params = new URLSearchParams(window.location.search);
-  const shareErr = params.get("share_err");
-  if (shareErr) {
-    const errEl = document.getElementById("uploadErr");
-    if (errEl) errEl.textContent = "Não foi possível ler o arquivo compartilhado. Selecione manualmente abaixo.";
+  const params = new URLSearchParams(location.search);
+  if (params.get("share_err")) {
     clearActiveJob();
+    showError("homeErr", "Não conseguimos ler o arquivo compartilhado. Escolha o arquivo aqui.");
     return;
   }
-
-  const jobId = params.get("job") || localStorage.getItem(ACTIVE_JOB_KEY);
+  const jobId = params.get("job") || store.get(ACTIVE_JOB_KEY);
   if (!jobId) return;
-
   try {
     const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-    if (!res.ok) {
-      clearActiveJob();
-      return;
-    }
+    if (!res.ok) { clearActiveJob(); return; }
     const d = await res.json();
     currentJob = d;
-    if (d.status === "DRAFT") {
-      openConfig(d);
-    } else if (d.status === "AWAITING_PAYMENT") {
-      openPixStep(d);
-    } else if (["PAID", "PRINTING", "RETAINED", "REFUNDING", "LATE_PAYMENT_REFUND"].includes(d.status)) {
-      renderJobStatus(d);
+    if (d.status === "DRAFT") openConfig(d);
+    else if (d.status === "AWAITING_PAYMENT") openPixStep(d);
+    else {
       startPolling();
-    } else if (["COMPLETED", "REFUNDED", "EXPIRED", "PENDING_AUDIT", "REFUND_ERROR", "FAILED"].includes(d.status)) {
-      renderJobStatus(d);
-    } else {
-      clearActiveJob();
+      if (!renderJobStatus(d)) resetFlow();
     }
   } catch (_) {}
 }
 
 function resetFlow() {
-  if (pollTimer) clearInterval(pollTimer);
+  stopPolling();
   currentJob = null;
   clearActiveJob();
-  for (const id of ["fileDoc", "fileFront", "fileBack"]) document.getElementById(id).value = "";
-  for (const id of ["dzDoc", "dzFront", "dzBack"]) document.getElementById(id).classList.remove("has-file");
-  const prev = document.getElementById("dzDocPreview");
-  const icon = document.getElementById("dzDocIcon");
-  if (prev) prev.classList.add("hidden");
-  if (icon) icon.classList.remove("hidden");
-  document.getElementById("dzDocTitle").textContent = "Toque para escolher o arquivo";
-  document.getElementById("dzDocSub").textContent = "PDF, foto da galeria, boleto ou comprovante";
-  document.getElementById("dzFrontTitle").textContent = "Foto da FRENTE";
-  document.getElementById("dzFrontSub").textContent = "Toque para tirar foto ou abrir galeria";
-  document.getElementById("dzBackTitle").textContent = "Foto do VERSO";
-  document.getElementById("dzBackSub").textContent = "Montamos os dois lados em 1 folha A4";
-  document.getElementById("btnDownloadPdf").classList.add("hidden");
-  document.getElementById("stPrivacy").classList.add("hidden");
-  document.getElementById("stOrderCode").classList.add("hidden");
-  document.getElementById("btnSupportWa").classList.add("hidden");
-  document.getElementById("btnNewPrint").classList.add("hidden");
+  setThumb(null);
+  for (const [input, slot] of [["fileFront", "dzFront"], ["fileBack", "dzBack"]]) {
+    $(input).value = "";
+    onIdPick(input, slot);
+  }
+  text("stTitle", "");
+  currentStep = "";
   loadPublicStatus();
 }
 

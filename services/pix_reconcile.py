@@ -51,10 +51,7 @@ def _age_minutes(job: Dict[str, Any]) -> float:
 
 
 def reconcile_once() -> None:
-    try:
-        expire_minutes = max(2, int(db.get_setting("pix_expire_minutes", "10") or 10))
-    except ValueError:
-        expire_minutes = 10
+    expire_minutes = db.get_pix_expire_minutes()
 
     for job in db.get_jobs_by_status("AWAITING_PAYMENT"):
         stale = _age_minutes(job) >= expire_minutes

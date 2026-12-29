@@ -2,94 +2,82 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#090b10" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#F1F5F3" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest-parceiro.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <title>Portal da Loja — Meu Totem</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <title>PrintFácil — Minha loja</title>
+  <script src="/static/theme.js?v=__ASSET_V__"></script>
   <link rel="stylesheet" href="/static/styles.css?v=__ASSET_V__" />
 </head>
 <body class="page-partner">
-  <div id="loginBox" class="wrap" style="max-width: 360px; margin-top: 72px;">
-    <div class="card">
-      <h1 style="margin-bottom:4px;">Portal da Loja</h1>
-      <p style="margin:0 0 18px; font-size:0.84rem; color:var(--muted);">Acompanhe seus ganhos e o status do totem (PIN inicial: 0000)</p>
-      <div class="field">
-        <label for="pinInput">PIN da Loja</label>
-        <input id="pinInput" type="password" inputmode="numeric" placeholder="••••" onkeydown="if(event.key==='Enter') doLogin()" />
-      </div>
-      <button class="btn" style="width:100%; margin-top:14px; padding:12px;" onclick="doLogin()">Entrar</button>
-      <div id="loginErr" style="color:#f87171; font-size:0.83rem; margin-top:10px; text-align:center;"></div>
+<main id="loginBox" class="wrap login">
+  <form class="card stack" onsubmit="doLogin(); return false">
+    <div><h1>Minha loja</h1><p class="muted">Veja seus ganhos e se o totem precisa de algo.</p></div>
+    <div class="field">
+      <label for="pinInput">PIN</label>
+      <input id="pinInput" type="password" inputmode="numeric" autocomplete="current-password" autofocus />
     </div>
-  </div>
+    <div id="loginErr" class="msg-err" role="alert"></div>
+    <button class="btn big wide">Entrar</button>
+  </form>
+</main>
 
-  <div id="appBox" class="wrap hidden">
-    <div class="topbar">
-      <div>
-        <h1 id="storeName">Meu Totem</h1>
-        <div style="font-size:0.8rem; color:var(--muted);" id="periodLabel">Resumo de ganhos</div>
-      </div>
-      <div style="display:flex; gap:8px;">
-        <button class="btn secondary" onclick="refreshPartner()">Atualizar</button>
+<main id="appBox" class="wrap hidden">
+  <header class="row between">
+    <h1 id="storeName" class="grow">Minha loja</h1>
+    <div class="row">
+        <button id="btnBigText" type="button" class="icon-btn" onclick="toggleBigText()" aria-pressed="false" aria-label="Letra maior">A+</button>
+        <button type="button" class="icon-btn" onclick="toggleTheme()" aria-label="Alternar tema claro ou escuro"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg></button>
         <button class="btn secondary" onclick="logout()">Sair</button>
-      </div>
     </div>
+  </header>
 
-    <div id="statusHero" class="status-hero ok">
-      <div id="statusIcon"></div>
-      <div>
-        <div class="title" id="statusTitle">Verificando...</div>
-        <div class="detail" id="statusDetail"></div>
-      </div>
+  <section id="statusHero" class="status-hero ok" role="status">
+    <div id="statusIcon" aria-hidden="true"></div>
+    <div>
+      <div class="title" id="statusTitle">Verificando…</div>
+      <div id="statusDetail"></div>
     </div>
+  </section>
 
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
-      <div class="nav" id="periodBar">
+  <div class="nav" id="periodBar" role="group" aria-label="Período">
         <button class="nav-btn" data-p="today" onclick="setPeriod('today')">Hoje</button>
-        <button class="nav-btn active" data-p="month" onclick="setPeriod('month')">Este Mês</button>
-        <button class="nav-btn" data-p="prev_month" onclick="setPeriod('prev_month')">Mês Passado</button>
+        <button class="nav-btn active" data-p="month" onclick="setPeriod('month')">Este mês</button>
+        <button class="nav-btn" data-p="prev_month" onclick="setPeriod('prev_month')">Mês passado</button>
         <button class="nav-btn" data-p="all" onclick="setPeriod('all')">Tudo</button>
       </div>
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <input id="partnerMonth" type="month" aria-label="Mês do extrato" style="padding:8px 10px; font-size:0.84rem;" />
-        <button id="btnPartnerCsv" class="btn" onclick="exportPartnerCSV()">Baixar Extrato (CSV)</button>
-      </div>
-    </div>
 
-    <div class="grid-kpi">
-      <div class="kpi highlight">
-        <div class="k" id="shareLabel">Seu Repasse</div>
-        <div class="v" id="pShare" style="color:#34d399;">R$ 0,00</div>
-      </div>
-      <div class="kpi">
-        <div class="k">Total Vendido no Ponto</div>
-        <div class="v" id="pGross">R$ 0,00</div>
-      </div>
-      <div class="kpi">
-        <div class="k">Folhas / Páginas Pagas</div>
-        <div class="v" id="pPages">0</div>
-      </div>
-      <div class="kpi">
-        <div class="k">Atendimentos Concluídos</div>
-        <div class="v" id="pJobs">0</div>
-      </div>
+  <section class="card stack">
+    <div>
+      <div class="k" id="shareLabel">Sua parte</div>
+      <div class="v hero" id="pShare">R$ 0,00</div>
     </div>
-
-    <div class="card">
-      <h2>Últimos Atendimentos no Ponto</h2>
-      <div style="overflow-x:auto;">
-        <table>
-          <thead>
-            <tr><th>Data / Hora</th><th>Serviço</th><th>Págs</th><th>Valor</th><th>Status</th></tr>
-          </thead>
-          <tbody id="partnerJobs"></tbody>
-        </table>
-      </div>
+    <div class="kpis">
+      <div><div class="k">Total vendido</div><div class="v" id="pGross">R$ 0,00</div></div>
+      <div><div class="k">Páginas pagas</div><div class="v" id="pPages">0</div></div>
+      <div><div class="k">Pedidos concluídos</div><div class="v" id="pJobs">0</div></div>
     </div>
-  </div>
+  </section>
 
-  <script src="/static/partner.js?v=__ASSET_V__"></script>
+  <section class="card">
+    <h2>Últimos pedidos</h2>
+    <table>
+      <thead><tr><th>Data</th><th>Serviço</th><th>Páginas</th><th>Valor</th><th>Situação</th></tr></thead>
+      <tbody id="partnerJobs"></tbody>
+    </table>
+  </section>
+
+  <section class="card row" style="align-items:end">
+    <div class="field grow" style="min-width:12rem">
+      <label for="partnerMonth">Extrato do mês (planilha)</label>
+      <input id="partnerMonth" type="month" />
+    </div>
+    <button id="btnPartnerCsv" class="btn secondary" onclick="exportPartnerCSV()">Baixar extrato</button>
+  </section>
+</main>
+<script src="/static/partner.js?v=__ASSET_V__"></script>
 </body>
 </html>

@@ -534,6 +534,21 @@ class TestAutonomy(Base):
         self.assertNotIn('"w"', self.http.get("/api/admin/settings", headers=self.admin).text)
 
 
+class TestInterface(Base):
+    def test_customer_sees_time_left_to_pay(self):
+        self.job(status="AWAITING_PAYMENT", pix_code="x")
+        self.age("j1", 4)
+        left = self.http.get("/api/jobs/j1").json()["pix_expires_in"]
+        self.assertTrue(350 <= left <= 360, left)
+
+    def test_pages_are_zoomable_and_do_not_reveal_pins(self):
+        for path in ("/", "/admin", "/parceiro", "/visor"):
+            html = self.http.get(path).text
+            self.assertNotIn("user-scalable=no", html, path)
+            self.assertNotIn("PIN inicial", html, path)
+            self.assertIn("/static/theme.js", html, path)
+
+
 class TestSupervisor(unittest.TestCase):
     SERVER = (
         "import http.server,sys,time\n"

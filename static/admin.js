@@ -19,7 +19,7 @@ function escHtml(s) {
 function showToast(msg, isErr = false) {
   const t = document.getElementById("toast");
   t.textContent = msg;
-  t.style.background = isErr ? "#dc2626" : "#10b981";
+  t.classList.toggle("is-err", isErr);
   t.classList.add("show");
   clearTimeout(t._timer);
   t._timer = setTimeout(() => t.classList.remove("show"), isErr ? 6000 : 2800);
@@ -29,10 +29,36 @@ function setAdminTab(tab) {
   document.getElementById("tabOverview").classList.toggle("hidden", tab !== "overview");
   document.getElementById("tabHistory").classList.toggle("hidden", tab !== "history");
   document.getElementById("tabSettings").classList.toggle("hidden", tab !== "settings");
+  document.getElementById("periodBar").classList.toggle("hidden", tab === "settings");
   document.getElementById("navOverview").classList.toggle("active", tab === "overview");
   document.getElementById("navHistory").classList.toggle("active", tab === "history");
   document.getElementById("navSettings").classList.toggle("active", tab === "settings");
 }
+
+function setSec(name) {
+  document.querySelectorAll("[data-sec]").forEach(el => el.classList.toggle("hidden", el.dataset.sec !== name));
+  document.querySelectorAll("#secBar button").forEach(b => b.classList.toggle("active", b.dataset.s === name));
+}
+
+function markDirty(dirty) {
+  document.getElementById("saveState").textContent = dirty ? "Alterações não salvas" : "Tudo salvo";
+}
+
+const STATUS_PT = {
+  DRAFT: ["Montando o pedido", ""], AWAITING_PAYMENT: ["Aguardando Pix", ""], PAID: ["Pago", "ok"],
+  PRINTING: ["Imprimindo", "ok"], COMPLETED: ["Concluído", "ok"], REFUNDED: ["Devolvido", "warn"],
+  REFUNDING: ["Devolvendo", "warn"], LATE_PAYMENT_REFUND: ["Pago fora do prazo", "warn"],
+  REFUND_ERROR: ["Devolução na fila", "err"], RETAINED: ["Impressora parou", "warn"],
+  PENDING_AUDIT: ["Conferir", "err"], EXPIRED: ["Não pagou", ""], FAILED: ["Falhou", "err"],
+};
+const SERVICE_PT = { PDF: "Arquivo", IMAGE: "Foto", ID_CARD: "RG/CNH", XEROX: "Cópia", SCAN_PDF: "Digitalização" };
+const PRINTER_PT = { idle: "Pronta", printing: "Imprimindo", warmup: "Aquecendo", other: "Parada", unknown: "Sem leitura" };
+const FLAG_PT = {
+  lowPaper: "pouco papel", noPaper: "sem papel", lowToner: "pouco toner", noToner: "sem toner", doorOpen: "tampa aberta",
+  inputTrayMissing: "bandeja fora do lugar", inputTrayEmpty: "bandeja vazia", outputFull: "saída cheia", outputNearFull: "saída quase cheia",
+  outputTrayMissing: "saída fora do lugar", markerSupplyMissing: "toner fora do lugar", overduePreventMaint: "manutenção vencida",
+  jammed: "papel enroscado", offline: "fora de linha", serviceRequested: "pede manutenção",
+};
 
 function setPeriod(p) {
   currentPeriod = p;
@@ -94,7 +120,7 @@ async function showApp() {
 async function loadSettings() {
   const res = await apiAdmin("/api/admin/settings");
   const s = await res.json();
-  document.getElementById("hdrTitle").textContent = s.machine_name || "Totem Admin";
+  document.getElementById("hdrTitle").textContent = s.machine_name || "Totem";
   document.getElementById("sName").value = s.machine_name;
   document.getElementById("sId").value = s.machine_id;
   document.getElementById("sIp").value = s.printer_ip;
@@ -133,6 +159,7 @@ async function loadSettings() {
   document.getElementById("sTgToken").value = s.telegram_bot_token || "";
   document.getElementById("sTgChat").value = s.telegram_chat_id || "";
   toggleGatewayBoxes();
+  markDirty(false);
 }
 
 async function saveSettings() {
@@ -188,8 +215,9 @@ async function saveSettings() {
   if (body.admin_pin) adminPin = body.admin_pin;
   {
     sessionStorage.setItem("totem_admin_pin", adminPin);
-    document.getElementById("hdrTitle").textContent = body.machine_name || "Totem Admin";
-    showToast("Configurações salvas!");
+    document.getElementById("hdrTitle").textContent = body.machine_name || "Totem";
+    markDirty(false);
+    showToast("Configurações salvas");
     refreshAll();
   }
   return true;
@@ -206,7 +234,7 @@ async function testTelegramAlert() {
   } catch (e) {
     showToast("Erro: " + e.message, true);
   } finally {
-    btn.disabled = false; btn.textContent = "Testar Telegram";
+    btn.disabled = false; btn.textContent = "Salvar e testar Telegram";
   }
 }
 
@@ -227,7 +255,7 @@ async function probePrinterIp() {
     const d = await res.json();
     if (!res.ok) throw new Error(d.detail || "Falha ao consultar SNMP");
     if (!d.online) {
-      out.style.color = "#f87171";
+      out.style.color = "var(--err-text)";
       out.textContent = `Sem resposta SNMP em ${ip}: ${d.block_reason || "offline"}`;
       showToast("Impressora não respondeu SNMP", true);
       return;
@@ -238,14 +266,14 @@ async function probePrinterIp() {
       .join(" • ");
     const colorTag = d.is_color ? "COLORIDA detectada!" : "Monocromática (P&B)";
     document.getElementById("sSupportsColor").value = d.is_color ? "1" : "0";
-    out.style.color = "#34d399";
+    out.style.color = "var(--brand-text)";
     out.textContent = `OK! ${d.model || ip} | ${colorTag} | Contador: ${d.life_count ?? "-"} | ${supList || "Sem leitura de suprimentos"}`;
-    showToast(d.is_color ? "Impressora COLORIDA detectada! Clique em Salvar Tudo." : "Impressora detectada! Clique em Salvar Tudo.");
+    showToast(d.is_color ? "Impressora COLORIDA detectada! Toque em Salvar." : "Impressora detectada! Toque em Salvar.");
   } catch (e) {
-    out.style.color = "#f87171";
+    out.style.color = "var(--err-text)";
     out.textContent = "Erro: " + e.message;
   } finally {
-    btn.disabled = false; btn.textContent = "Detectar SNMP";
+    btn.disabled = false; btn.textContent = "Testar conexão";
   }
 }
 
@@ -271,7 +299,7 @@ async function printTestPage() {
   } catch (e) {
     showToast("Erro: " + e.message, true);
   } finally {
-    btn.disabled = false; btn.textContent = "Imprimir Página de Teste";
+    btn.disabled = false; btn.textContent = "Imprimir teste";
   }
 }
 
@@ -297,7 +325,7 @@ async function downloadQrPoster() {
   } catch (e) {
     showToast("Erro: " + e.message, true);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Baixar Placa QR (PDF A4)"; }
+    if (btn) { btn.disabled = false; btn.textContent = "Baixar placa para imprimir"; }
   }
 }
 
@@ -382,56 +410,57 @@ async function refreshAll() {
     const snap = d.snapshot || {};
     const s = d.report.summary;
 
-    document.getElementById("hdrTitle").textContent = d.machine_name || "Totem Admin";
+    document.getElementById("hdrTitle").textContent = d.machine_name || "Totem";
     document.getElementById("hdrModel").textContent = snap.model || "Sem resposta SNMP";
-    document.getElementById("periodTitle").textContent = `Fechamento — ${d.report.period_label}`;
-    document.getElementById("histTitle").textContent = `Pedidos — ${d.report.period_label}`;
+    document.getElementById("periodTitle").textContent = d.report.period_label;
+    document.getElementById("histTitle").textContent = `Pedidos: ${d.report.period_label}`;
 
     const banners = [];
     if (d.low_supply_alerts && d.low_supply_alerts.length) {
-      banners.push("Suprimento baixo: " + d.low_supply_alerts.join(" • "));
+      banners.push("Acabando: " + d.low_supply_alerts.join(" • "));
     }
     if (s.refund_error_count > 0) {
-      banners.push(`${s.refund_error_count} estorno(s) aguardando reenvio no Histórico`);
+      banners.push(s.refund_error_count === 1 ? "1 devolução na fila do banco, o sistema tenta de novo sozinho" : `${s.refund_error_count} devoluções na fila do banco, o sistema tenta de novo sozinho`);
     }
     if (s.pending_audit_count > 0) {
-      banners.push(`${s.pending_audit_count} pedido(s) parados ou em auditoria: confira no Histórico`);
+      banners.push(`${s.pending_audit_count} ${s.pending_audit_count === 1 ? "pedido" : "pedidos"} para conferir em Pedidos`);
     }
     if (d.weak_pins) {
-      banners.push("PIN técnico curto ou PIN da loja padrão: troque em Configurações antes de ativar o Pix real");
+      banners.push("Troque os PINs em Configurações, Proteções, antes de cobrar de verdade");
     }
     const ab = document.getElementById("alertBanner");
     if (banners.length) {
-      ab.textContent = "Atenção: " + banners.join(" | ");
+      ab.textContent = banners.join(". ") + ".";
       ab.classList.remove("hidden");
     } else {
       ab.classList.add("hidden");
     }
 
     const tb = document.getElementById("tunnelBadge");
-    if (d.tunnel_url) {
-      tb.className = "pill ok"; tb.innerHTML = '<span class="dot"></span>HTTPS Público';
+    const isPublic = Boolean(d.tunnel_url) || /^https:/.test(d.client_url || "");
+    if (isPublic) {
+      tb.className = "pill ok"; tb.innerHTML = '<span class="dot"></span>Internet';
     } else {
       tb.className = "pill warn"; tb.innerHTML = `<span class="dot"></span>${escHtml(d.tunnel_status)}`;
     }
 
     const b = document.getElementById("hdrBadge");
     if (d.machine_mode === "MAINTENANCE") {
-      b.className = "pill warn"; b.innerHTML = '<span class="dot"></span>MANUTENÇÃO';
+      b.className = "pill warn"; b.innerHTML = '<span class="dot"></span>Manutenção';
     } else if (d.printing_busy) {
-      b.className = "pill warn"; b.innerHTML = '<span class="dot"></span>IMPRIMINDO';
+      b.className = "pill warn"; b.innerHTML = '<span class="dot"></span>Imprimindo';
     } else if (snap.can_accept_job) {
-      b.className = "pill ok"; b.innerHTML = `<span class="dot"></span>ONLINE • ${d.pix_mode}`;
+      b.className = "pill ok"; b.innerHTML = `<span class="dot"></span>Pronta${d.pix_mode === "MOCK" ? " · modo teste" : ""}`;
     } else {
-      b.className = "pill err"; b.innerHTML = '<span class="dot"></span>BLOQUEADA';
+      b.className = "pill err"; b.innerHTML = '<span class="dot"></span>Parada';
     }
 
-    document.getElementById("mStatus").textContent = snap.online ? snap.status : "offline";
+    document.getElementById("mStatus").textContent = snap.online ? (PRINTER_PT[snap.status] || snap.status) : "Sem conexão";
     document.getElementById("mCounter").textContent = snap.life_count ?? "-";
     document.getElementById("mFlags").textContent =
-      (snap.error_flags && snap.error_flags.length) ? "Flags: " + snap.error_flags.join(", ") : "";
+      (snap.error_flags && snap.error_flags.length) ? "Atenção: " + snap.error_flags.map(x => FLAG_PT[x] || x).join(", ") : "";
     document.getElementById("mAlerts").textContent =
-      (snap.critical_alerts && snap.critical_alerts.length) ? "Alertas: " + snap.critical_alerts.join(" | ") : "";
+      (snap.critical_alerts && snap.critical_alerts.length) ? "Mensagem da impressora: " + snap.critical_alerts.join(" | ") : "";
 
     const sbox = document.getElementById("suppliesBox");
     sbox.innerHTML = "";
@@ -453,7 +482,7 @@ async function refreshAll() {
     if (mActive) {
       const m = d.active_maintenance;
       document.getElementById("maintInfo").textContent =
-        `${m.reason} • Início: ${m.start_counter ?? "-"}`;
+        `Em manutenção desde o contador ${m.start_counter ?? "-"}`;
     }
 
     lastClientUrl = d.client_url;
@@ -461,15 +490,13 @@ async function refreshAll() {
     document.getElementById("qrSvg").innerHTML = d.qr_svg;
     const link = document.getElementById("clientLink");
     link.href = d.client_url; link.textContent = d.client_url;
-    document.getElementById("openClientBtn").href = d.client_url;
 
     const plink = document.getElementById("partnerLink");
     plink.href = d.partner_url; plink.textContent = d.partner_url;
-    document.getElementById("openPartnerBtn").href = d.partner_url;
 
-    document.getElementById("tunnelHint").textContent = d.tunnel_url
-      ? "Funciona no Wi-Fi e no 4G/5G."
-      : "Acesso via Wi-Fi local da rede.";
+    document.getElementById("tunnelHint").textContent = isPublic
+      ? "Abre em qualquer celular."
+      : "Só abre em celulares neste Wi-Fi.";
 
     const pBox = document.getElementById("presenceBox");
     if (d.require_scan_code && d.presence_code) {
@@ -489,8 +516,9 @@ async function refreshAll() {
     const jt = document.getElementById("jobsTable");
     jt.innerHTML = d.report.recent_jobs.map(j => {
       const safeId = escHtml(j.id);
+      const label = STATUS_PT[j.status] || [j.status, ""];
       const retryBtn = (j.status === "REFUND_ERROR")
-        ? ` <button class="btn danger-btn mini" onclick="retryRefund('${safeId}')">Reenviar</button>`
+        ? ` <button class="btn danger-btn mini" onclick="retryRefund('${safeId}')">Devolver agora</button>`
         : (j.status === "PENDING_AUDIT" || j.status === "RETAINED")
           ? ` <button class="btn secondary mini" onclick="resolveAudit('${safeId}', 'delivered')">Entregue</button>`
             + ` <button class="btn danger-btn mini" onclick="resolveAudit('${safeId}', 'refund')">Estornar</button>`
@@ -499,29 +527,29 @@ async function refreshAll() {
         ? `<br><small>devolvido ${brl(j.refund_amount)}</small>`
         : "";
       const counterCol = (j.job_type === "SCAN_PDF")
-        ? "PDF Digital"
-        : `${escHtml(j.count_before ?? "-")} → ${escHtml(j.count_after ?? "-")}`;
+        ? "não usa"
+        : j.count_before == null ? "-" : `${escHtml(j.count_before ?? "-")} → ${escHtml(j.count_after ?? "-")}`;
       return `
         <tr>
-          <td>${escHtml(j.created_at)}</td>
-          <td><strong>[${escHtml(j.job_type)}${j.color_mode === "color" ? " • COR" : ""}]</strong> ${escHtml(j.filename)}</td>
-          <td>${escHtml(j.total_billable_pages)}${j.duplex ? " (D)" : ""}</td>
-          <td>${brl(j.amount)}${refundInfo}</td>
-          <td title="${escHtml(j.message || "")}">${escHtml(j.status)}</td>
-          <td>${counterCol}${retryBtn}</td>
+          <td>${escHtml(dateBr(j.created_at))}</td>
+          <td><strong>${escHtml(SERVICE_PT[j.job_type] || j.job_type)}${j.color_mode === "color" ? " colorida" : ""}</strong> ${escHtml(j.filename)}</td>
+          <td data-l="Páginas">${escHtml(j.total_billable_pages)}${j.duplex ? " (frente e verso)" : ""}</td>
+          <td data-l="Valor"><span>${brl(j.amount)}${refundInfo}</span></td>
+          <td data-l="Situação" title="${escHtml(j.message || "")}"><span class="tag ${label[1]}">${escHtml(label[0])}</span></td>
+          <td data-l="Contador"><span>${counterCol}${retryBtn ? "<br>" + retryBtn : ""}</span></td>
         </tr>`;
     }).join("") || "<tr><td colspan='6' style='color:var(--muted)'>Nenhum pedido neste período.</td></tr>";
 
     const dt = document.getElementById("devTable");
     dt.innerHTML = d.report.recent_deviations.map(x => `
       <tr>
-        <td>${escHtml(x.detected_at)}</td>
-        <td>${escHtml(x.prev_counter)}</td>
-        <td>${escHtml(x.new_counter)}</td>
-        <td style="color:#f87171;font-weight:700;">+${escHtml(x.delta_pages)}</td>
+        <td>${escHtml(dateBr(x.detected_at))}</td>
+        <td data-l="Antes">${escHtml(x.prev_counter)}</td>
+        <td data-l="Depois">${escHtml(x.new_counter)}</td>
+        <td data-l="Folhas"><strong>+${escHtml(x.delta_pages)}</strong></td>
         <td>${escHtml(x.note)}</td>
       </tr>
-    `).join("") || "<tr><td colspan='5' style='color:var(--muted)'>Nenhum desvio neste período.</td></tr>";
+    `).join("") || "<tr><td colspan='5' style='color:var(--muted)'>Nenhuma. Tudo que saiu tem pedido.</td></tr>";
   } catch (e) {
     console.error(e);
   }

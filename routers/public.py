@@ -1,6 +1,7 @@
 import threading
 import time
 import uuid
+from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
@@ -71,6 +72,9 @@ def public_job_view(job: Dict[str, Any]) -> Dict[str, Any]:
     if status == "COMPLETED" and job["job_type"] == "SCAN_PDF":
         out["download_token"] = job.get("download_token") or ""
     if status == "AWAITING_PAYMENT":
+        limit = db.get_pix_expire_minutes() * 60
+        age = (datetime.now() - datetime.strptime(job["updated_at"], "%Y-%m-%d %H:%M:%S")).total_seconds()
+        out["pix_expires_in"] = max(0, int(limit - age))
         out["pix_mode"] = (job.get("pix_mode") or db.get_setting("pix_mode", "MOCK")).upper()
         if job.get("pix_code"):
             out["pix_qr_svg"] = build_qr_svg(job["pix_code"], px=180)

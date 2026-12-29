@@ -55,7 +55,7 @@ async function exportPartnerCSV() {
   initPartnerMonth();
   const ym = (document.getElementById("partnerMonth")?.value || "").trim();
   const btn = document.getElementById("btnPartnerCsv");
-  if (btn) { btn.disabled = true; btn.textContent = "Gerando CSV..."; }
+  if (btn) { btn.disabled = true; btn.textContent = "Gerando…"; }
   try {
     const res = await fetch(`/api/partner/export-csv?month=${encodeURIComponent(ym)}`, {
       headers: { "X-Partner-Pin": partnerPin },
@@ -78,7 +78,7 @@ async function exportPartnerCSV() {
   } catch (e) {
     alert("Erro de rede ao baixar extrato.");
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "Baixar Extrato (CSV)"; }
+    if (btn) { btn.disabled = false; btn.textContent = "Baixar extrato"; }
   }
 }
 
@@ -88,7 +88,7 @@ async function showApp() {
   initPartnerMonth();
   await refreshPartner();
   if (timer) clearInterval(timer);
-  timer = setInterval(refreshPartner, 6000);
+  timer = setInterval(refreshPartner, 10000);
 }
 
 async function refreshPartner() {
@@ -100,7 +100,6 @@ async function refreshPartner() {
     const d = await res.json();
 
     document.getElementById("storeName").textContent = d.machine_name;
-    document.getElementById("periodLabel").textContent = `Portal da Loja • ${d.period_label}`;
 
     const st = d.friendly_status;
     const hero = document.getElementById("statusHero");
@@ -112,7 +111,7 @@ async function refreshPartner() {
       : `<svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
 
     const s = d.summary;
-    document.getElementById("shareLabel").textContent = `Seu Repasse (${s.revenue_share_pct}%)`;
+    document.getElementById("shareLabel").textContent = `Sua parte (${s.revenue_share_pct}%)`;
     document.getElementById("pShare").textContent = brl(s.partner_share);
     document.getElementById("pGross").textContent = brl(s.gross_revenue);
     document.getElementById("pPages").textContent = s.billed_pages;
@@ -121,13 +120,13 @@ async function refreshPartner() {
     const tb = document.getElementById("partnerJobs");
     tb.innerHTML = d.recent_jobs.map(j => `
       <tr>
-        <td>${escP(j.created_at)}</td>
-        <td>${escP(j.service)}</td>
-        <td>${escP(j.pages)}</td>
-        <td>${brl(j.amount)}</td>
-        <td><span class="tag ${j.is_ok ? "ok" : "warn"}">${escP(j.status)}</span></td>
+        <td>${escP(dateBr(j.created_at))}</td>
+        <td data-l="Serviço">${escP(j.service)}</td>
+        <td data-l="Páginas">${escP(j.pages)}</td>
+        <td data-l="Valor">${brl(j.amount)}</td>
+        <td data-l="Situação"><span class="tag ${j.is_ok ? "ok" : "warn"}">${escP(j.status)}</span></td>
       </tr>
-    `).join("") || "<tr><td colspan='5' style='color:var(--muted)'>Nenhum atendimento neste período.</td></tr>";
+    `).join("") || "<tr><td colspan='5' style='color:var(--muted)'>Nenhum pedido neste período.</td></tr>";
   } catch (e) {
     console.error(e);
   }

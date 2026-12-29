@@ -2,360 +2,243 @@
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#090b10" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#F1F5F3" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <title>Totem Admin — Técnico</title>
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <title>PrintFácil — Técnico</title>
+  <script src="/static/theme.js?v=__ASSET_V__"></script>
   <link rel="stylesheet" href="/static/styles.css?v=__ASSET_V__" />
 </head>
 <body class="page-admin">
-  <div id="loginBox" class="wrap" style="max-width: 360px; margin-top: 72px;">
-    <div class="card">
-      <h1 style="margin:0 0 4px; font-size:1.3rem;">Painel Técnico</h1>
-      <p style="margin:0 0 18px; font-size:0.84rem; color:var(--muted);">Acesso administrativo completo (PIN inicial: 1234)</p>
-      <div class="field">
-        <label for="pinInput">PIN técnico</label>
-        <input id="pinInput" type="password" inputmode="numeric" placeholder="••••" onkeydown="if(event.key==='Enter') doLogin()" />
-      </div>
-      <button class="btn" style="width:100%; margin-top:14px; padding:12px;" onclick="doLogin()">Acessar</button>
-      <div style="text-align:center; margin-top:14px;">
-        <a href="/parceiro" class="link">Sou dono da loja (ir para Portal Parceiro)</a>
-      </div>
-      <div id="loginErr" style="color:#f87171; font-size:0.83rem; margin-top:10px; text-align:center;"></div>
+<main id="loginBox" class="wrap login">
+  <form class="card stack" onsubmit="doLogin(); return false">
+    <div><h1>Painel técnico</h1><p class="muted">Acesso restrito à manutenção.</p></div>
+    <div class="field">
+      <label for="pinInput">PIN</label>
+      <input id="pinInput" type="password" inputmode="numeric" autocomplete="current-password" autofocus />
     </div>
-  </div>
+    <div id="loginErr" class="msg-err" role="alert"></div>
+    <button class="btn big wide">Entrar</button>
+    <a href="/parceiro">Sou da loja</a>
+  </form>
+</main>
 
-  <div id="appBox" class="wrap hidden">
-    <div class="topbar">
-      <div>
-        <h1 id="hdrTitle">Totem Admin</h1>
-        <div class="sub" id="hdrModel">Conectando à impressora...</div>
-      </div>
-      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-        <span id="tunnelBadge" class="pill warn"><span class="dot"></span>Rede</span>
-        <span id="hdrBadge" class="pill warn"><span class="dot"></span>...</span>
-        <button class="btn secondary" onclick="refreshAll()">Atualizar</button>
+<main id="appBox" class="wrap hidden">
+  <header class="row between">
+    <div class="grow">
+      <h1 id="hdrTitle">Totem</h1>
+      <p class="small muted" id="hdrModel">Conectando à impressora…</p>
+    </div>
+    <div class="row">
+      <span id="tunnelBadge" class="pill warn">Rede</span>
+      <span id="hdrBadge" class="pill warn">…</span>
+        <button id="btnBigText" type="button" class="icon-btn" onclick="toggleBigText()" aria-pressed="false" aria-label="Letra maior">A+</button>
+        <button type="button" class="icon-btn" onclick="toggleTheme()" aria-label="Alternar tema claro ou escuro"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg></button>
         <button class="btn secondary" onclick="logout()">Sair</button>
-      </div>
     </div>
+  </header>
 
-    <div id="alertBanner" class="alert-banner hidden"></div>
+  <div id="alertBanner" class="note warn hidden" role="status"></div>
 
-    <div class="bar-controls">
-      <div class="nav">
-        <button id="navOverview" class="nav-btn active" onclick="setAdminTab('overview')">Visão Geral</button>
-        <button id="navHistory" class="nav-btn" onclick="setAdminTab('history')">Histórico</button>
-        <button id="navSettings" class="nav-btn" onclick="setAdminTab('settings')">Preços &amp; Config</button>
-      </div>
-
-      <div class="nav" id="periodBar">
+  <div class="row between">
+    <nav class="nav" aria-label="Seções">
+      <button id="navOverview" class="nav-btn active" onclick="setAdminTab('overview')">Início</button>
+      <button id="navHistory" class="nav-btn" onclick="setAdminTab('history')">Pedidos</button>
+      <button id="navSettings" class="nav-btn" onclick="setAdminTab('settings')">Configurações</button>
+    </nav>
+      <div class="nav" id="periodBar" role="group" aria-label="Período">
         <button class="nav-btn" data-p="today" onclick="setPeriod('today')">Hoje</button>
-        <button class="nav-btn period-active" data-p="month" onclick="setPeriod('month')">Este Mês</button>
-        <button class="nav-btn" data-p="prev_month" onclick="setPeriod('prev_month')">Mês Passado</button>
+        <button class="nav-btn period-active" data-p="month" onclick="setPeriod('month')">Este mês</button>
+        <button class="nav-btn" data-p="prev_month" onclick="setPeriod('prev_month')">Mês passado</button>
         <button class="nav-btn" data-p="all" onclick="setPeriod('all')">Tudo</button>
       </div>
+  </div>
+
+  <div id="tabOverview" class="stack">
+    <section class="card stack">
+      <div class="row between">
+        <h2 id="periodTitle">Este mês</h2>
+        <div class="row">
+          <button class="btn secondary mini" onclick="copyWhatsAppReport()">Copiar resumo</button>
+          <button class="btn secondary mini" onclick="exportCSV()">Baixar planilha</button>
+        </div>
+      </div>
+      <div class="kpis">
+        <div><div class="k">Sua parte</div><div class="v" id="fNet">R$ 0,00</div></div>
+        <div><div class="k">Total vendido</div><div class="v" id="fGross">R$ 0,00</div></div>
+        <div><div class="k">Parte da loja</div><div class="v" id="fShare">R$ 0,00</div></div>
+        <div><div class="k">Páginas pagas</div><div class="v" id="fPages">0</div></div>
+        <div><div class="k">Folhas de manutenção</div><div class="v" id="fMaint">0</div></div>
+        <div><div class="k">Folhas sem pedido</div><div class="v" id="fDev">0</div></div>
+      </div>
+    </section>
+
+    <div class="grid2">
+      <section class="card">
+        <div class="row between">
+          <h2>Impressora</h2>
+          <button id="btnTestPage" class="btn secondary mini" onclick="printTestPage()">Imprimir teste</button>
+        </div>
+        <div class="kpis" style="margin-top:.75rem">
+          <div><div class="k">Situação</div><div class="v" id="mStatus">-</div></div>
+          <div><div class="k">Contador</div><div class="v" id="mCounter">-</div></div>
+        </div>
+        <p id="mFlags" class="msg-err" style="margin-top:.75rem"></p>
+        <p id="mAlerts" class="small muted" style="margin-top:.5rem"></p>
+        <div id="suppliesBox"></div>
+      </section>
+
+      <section class="card stack">
+        <h2>Manutenção</h2>
+        <p class="muted">Fecha o totem para clientes e conta à parte as folhas que saírem.</p>
+        <div id="maintOff" class="stack">
+          <div class="field">
+            <label for="maintReason">Motivo</label>
+            <select id="maintReason"><option value="MANUTENCAO">Manutenção ou teste</option><option value="USO_INTERNO">Uso da loja</option></select>
+          </div>
+          <button class="btn secondary wide" onclick="toggleMaintenance(true)">Iniciar manutenção</button>
+        </div>
+        <div id="maintOn" class="stack hidden">
+          <p class="note warn" id="maintInfo"></p>
+          <button class="btn wide" onclick="toggleMaintenance(false)">Encerrar e reabrir o totem</button>
+        </div>
+      </section>
     </div>
 
-    <!-- ABA 1: VISÃO GERAL -->
-    <div id="tabOverview" style="display:grid; gap:16px;">
-      <div class="card">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
-          <h2 style="margin:0;" id="periodTitle">Fechamento — Este Mês</h2>
-          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button class="btn secondary" onclick="copyWhatsAppReport()">Copiar Resumo WhatsApp</button>
-            <button class="btn accent-btn" onclick="exportCSV()">Baixar CSV (Excel)</button>
+    <div class="grid2">
+      <section class="card stack">
+        <h2>QR Code do cliente</h2>
+        <div class="row" style="align-items:flex-start">
+          <div class="qr-box" id="qrSvg"></div>
+          <div class="grow stack-sm" style="min-width:11rem">
+            <a id="clientLink" class="link" href="#" target="_blank" rel="noopener">-</a>
+            <p id="tunnelHint" class="small muted"></p>
+            <p id="presenceBox" class="note warn hidden">Código do scanner agora: <strong id="presenceCodeVal">----</strong></p>
           </div>
         </div>
-        <div class="grid-kpi">
-          <div class="kpi"><div class="k">Receita Bruta</div><div class="v" id="fGross" style="color:#34d399;">R$ 0,00</div></div>
-          <div class="kpi"><div class="k">Repasse Loja</div><div class="v" id="fShare">R$ 0,00</div></div>
-          <div class="kpi"><div class="k">Seu Líquido</div><div class="v" id="fNet" style="color:#60a5fa;">R$ 0,00</div></div>
-          <div class="kpi"><div class="k">Páginas Pagas</div><div class="v" id="fPages">0</div></div>
-          <div class="kpi"><div class="k">Manutenção</div><div class="v" id="fMaint" style="color:#fbbf24;">0</div></div>
-          <div class="kpi"><div class="k">Desvios Fora</div><div class="v" id="fDev" style="color:#f87171;">0</div></div>
-        </div>
-      </div>
-
-      <div class="grid2">
-        <div class="card">
-          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:14px;">
-            <h2 style="margin:0;">Impressora ao Vivo (SNMP)</h2>
-            <button id="btnTestPage" class="btn secondary mini" onclick="printTestPage()">Imprimir Página de Teste</button>
-          </div>
-          <div class="grid-kpi" style="grid-template-columns:1fr 1fr;">
-            <div class="kpi"><div class="k">Motor</div><div class="v" id="mStatus" style="font-size:1.1rem;">-</div></div>
-            <div class="kpi"><div class="k">Contador Físico</div><div class="v" id="mCounter" style="font-size:1.1rem;">-</div></div>
-          </div>
-          <div id="mFlags" style="margin-top:10px; font-size:0.83rem; color:#fbbf24;"></div>
-          <div id="mAlerts" style="margin-top:6px; font-size:0.83rem; color:#f87171;"></div>
-          <div id="suppliesBox"></div>
-        </div>
-
-        <div class="card" style="display:flex; flex-direction:column; justify-content:space-between; gap:14px;">
-          <div>
-            <h2>Modo Manutenção</h2>
-            <p style="margin:0 0 12px; font-size:0.84rem; color:var(--muted);">
-              Bloqueia o totem para clientes e registra todas as folhas impressas até encerrar sem gerar cobrança nem desvio.
-            </p>
-            <div id="maintOff">
-              <div class="field" style="margin-bottom:10px;">
-                <label for="maintReason">Classificar folhas como</label>
-                <select id="maintReason">
-                  <option value="MANUTENCAO">Manutenção Técnica / Teste</option>
-                  <option value="USO_INTERNO">Uso Interno da Loja</option>
-                </select>
-              </div>
-              <button class="btn warn-btn" style="width:100%;" onclick="toggleMaintenance(true)">Ativar Modo Manutenção</button>
-            </div>
-            <div id="maintOn" class="hidden">
-              <div class="kpi" style="border-color:#d97706; margin-bottom:10px;">
-                <div class="k">Em andamento</div>
-                <div class="v" id="maintInfo" style="font-size:0.9rem; color:#fbbf24;"></div>
-              </div>
-              <button class="btn danger-btn" style="width:100%;" onclick="toggleMaintenance(false)">Encerrar e Fechar Contador</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="grid2">
-        <div class="card">
-          <h2>Acesso do Cliente (QR Code)</h2>
-          <div class="row" style="align-items:center; gap:18px;">
-            <div class="qr-box" id="qrSvg"></div>
-            <div style="flex:1; min-width:190px; display:grid; gap:8px;">
-              <a id="clientLink" class="link" href="#" target="_blank">-</a>
-              <div id="tunnelHint" style="font-size:0.78rem; color:var(--muted);"></div>
-              <div id="presenceBox" class="hidden" style="font-size:0.82rem; color:#fde68a; background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); border-radius:9px; padding:7px 10px;">
-                Código Scanner agora: <strong id="presenceCodeVal" style="font-size:1rem; letter-spacing:0.12em;">----</strong>
-              </div>
-              <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
-                <a id="openClientBtn" class="btn" href="#" target="_blank">Abrir Cliente</a>
-                <button id="btnQrPoster" class="btn accent-btn" onclick="downloadQrPoster()">Baixar Placa QR (PDF A4)</button>
-                <a class="btn secondary" href="/visor">Editar Visor</a>
-                <button class="btn secondary" onclick="copyText(lastClientUrl, 'Link do cliente copiado!')">Copiar Link</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card" style="display:flex; flex-direction:column; justify-content:space-between;">
-          <div>
-            <h2>Portal da Empresa / Loja (/parceiro)</h2>
-            <p style="margin:0 0 12px; font-size:0.84rem; color:var(--muted);">
-              Envie este link e o <strong>PIN da Loja</strong> para seus amigos da tabacaria acompanharem o faturamento, repasse e se precisa repor papel — sem acesso técnico.
-            </p>
-            <a id="partnerLink" class="link" href="/parceiro" target="_blank">/parceiro</a>
-          </div>
-          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:14px;">
-            <a id="openPartnerBtn" class="btn accent-btn" href="/parceiro" target="_blank">Abrir Portal Parceiro</a>
-            <button class="btn secondary" onclick="copyText(lastPartnerUrl, 'Link do parceiro copiado!')">Copiar Link Parceiro</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- ABA 2: HISTÓRICO -->
-    <div id="tabHistory" class="hidden" style="display:grid; gap:16px;">
-      <div class="card">
-        <h2 id="histTitle">Pedidos no período</h2>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr><th>Data</th><th>Serviço / Arquivo</th><th>Págs</th><th>Valor</th><th>Status</th><th>Contador / Ação</th></tr>
-            </thead>
-            <tbody id="jobsTable"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Desvios de Contador (Folhas fora do sistema)</h2>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr><th>Detectado em</th><th>Anterior</th><th>Atual</th><th>Fora</th><th>Obs</th></tr>
-            </thead>
-            <tbody id="devTable"></tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-
-    <!-- ABA 3: CONFIGURAÇÕES -->
-    <div id="tabSettings" class="hidden" style="display:grid; gap:16px;">
-      <div class="card">
-        <h2>Tarifas, Repasse &amp; Acessos</h2>
         <div class="row">
-          <div class="field"><label>1ª Pág. P&amp;B / Xerox (R$)</label><input id="sP1" type="number" step="0.05" min="0.01" /></div>
-          <div class="field"><label>Pág. Extra P&amp;B (R$)</label><input id="sP2" type="number" step="0.05" min="0" /></div>
-          <div class="field"><label>1ª Pág. Colorida (R$)</label><input id="sP1Color" type="number" step="0.05" min="0.01" /></div>
-          <div class="field"><label>Pág. Extra Colorida (R$)</label><input id="sP2Color" type="number" step="0.05" min="0" /></div>
-          <div class="field"><label>Digitalizar PDF/pág (R$)</label><input id="sPScan" type="number" step="0.05" min="0.01" /></div>
-          <div class="field"><label>Repasse Loja (%)</label><input id="sShare" type="number" step="1" min="0" max="100" /></div>
+          <button id="btnQrPoster" class="btn" onclick="downloadQrPoster()">Baixar placa para imprimir</button>
+          <button class="btn secondary" onclick="copyText(lastClientUrl, 'Link copiado')">Copiar link</button>
+          <a class="btn secondary" href="/visor">Tela da impressora</a>
         </div>
-        <div class="row" style="margin-top:12px;">
-          <div class="field"><label>PIN Técnico (/admin)</label><input id="sPin" type="text" /></div>
-          <div class="field"><label>PIN da Loja (/parceiro)</label><input id="sPartnerPin" type="text" /></div>
-        </div>
-      </div>
+      </section>
 
-      <div class="card">
-        <h2>Gateway Pix (Estorno Automático)</h2>
-        <div class="row">
-          <div class="field">
-            <label>Gateway Ativo</label>
-            <select id="sPixMode" onchange="toggleGatewayBoxes()">
-              <option value="MOCK">MOCK (Teste grátis / simulado)</option>
-              <option value="MERCADO_PAGO">Mercado Pago PF/PJ (Estorno auto • ~0,99%)</option>
-              <option value="INTER_PJ">Banco Inter PJ (API Pix v2 • Estorno auto • 0%)</option>
-            </select>
-          </div>
-        </div>
-
-        <div id="boxMP" class="gw-box hidden">
-          <div class="row">
-            <div class="field" style="flex:2;"><label>Access Token Mercado Pago (APP_USR-...)</label><input id="sMpToken" type="password" /></div>
-            <div class="field"><label>E-mail padrão pagador</label><input id="sMpEmail" type="text" /></div>
-          </div>
-        </div>
-
-        <div id="boxInter" class="gw-box hidden">
-          <div class="row">
-            <div class="field"><label>Inter Client ID</label><input id="sInterId" type="text" /></div>
-            <div class="field"><label>Inter Client Secret</label><input id="sInterSecret" type="password" /></div>
-            <div class="field"><label>Chave Pix PJ</label><input id="sInterKey" type="text" /></div>
-          </div>
-          <div class="row" style="margin-top:10px;">
-            <div class="field"><label>Certificado (.crt)</label><input id="sInterCert" type="text" /></div>
-            <div class="field"><label>Chave Privada (.key)</label><input id="sInterKeyFile" type="text" /></div>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Impressora &amp; Rede</h2>
-        <div class="row">
-          <div class="field"><label>Nome do Ponto</label><input id="sName" type="text" /></div>
-          <div class="field"><label>ID da Máquina</label><input id="sId" type="text" /></div>
-          <div class="field"><label>IP da Impressora</label><input id="sIp" type="text" placeholder="Ex.: 192.168.14.xxx" /></div>
-          <div class="field"><label>Community SNMP</label><input id="sComm" type="text" /></div>
-          <div class="field"><label>Community SNMP de escrita (reinício remoto, opcional)</label><input id="sCommWrite" type="password" autocomplete="off" /></div>
-          <button type="button" class="btn secondary" onclick="restartPrinter()">Reiniciar impressora</button>
-          <button id="btnProbePrinter" type="button" class="btn accent-btn" onclick="probePrinterIp()">Detectar SNMP</button>
-        </div>
-        <div id="probeResult" style="margin-top:10px; font-size:0.83rem; color:var(--muted);"></div>
-        <div class="row" style="margin-top:12px;">
-          <div class="field">
-            <label>Impressora Colorida</label>
-            <select id="sSupportsColor">
-              <option value="0">Não — Somente Preto e Branco</option>
-              <option value="1">Sim — Colorida (P&amp;B + Cor)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Protocolo</label>
-            <select id="sProto">
-              <option value="ipp">IPP Porta 631 (PDF nativo)</option>
-              <option value="raw9100">TCP 9100 (PDF puro)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Contador Duplex</label>
-            <select id="sDuplexMode">
-              <option value="per_face">Por face (+2)</option>
-              <option value="per_sheet">Por folha (+1)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Keep-Alive Diurno (08h-23h)</label>
-            <select id="sKeepAwake">
-              <option value="0">Desligado (Bancada)</option>
-              <option value="1">Ligado (Tabacaria 24/7)</option>
-            </select>
-          </div>
-        </div>
-        <div class="row" style="margin-top:12px;">
-          <div class="field" style="flex:2;">
-            <label>URL Pública Manual (vazio = Túnel automático ou Wi-Fi local)</label>
-            <input id="sUrl" type="text" placeholder="Vazio = automático" />
-          </div>
-          <button class="btn" style="padding:11px 24px;" onclick="saveSettings()">Salvar Tudo</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Segurança Anti-Abuso &amp; Alertas Telegram</h2>
-        <div class="row">
-          <div class="field">
-            <label>Permitir Scanner no Vidro (Flatbed)</label>
-            <select id="sAllowFlatbed">
-              <option value="0">Não — Somente ADF (Recomendado / vidro selado)</option>
-              <option value="1">Sim — Liberar Vidro + ADF (balcão assistido)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Código de Presença no Scanner (anti-abuso remoto)</label>
-            <select id="sReqScanCode">
-              <option value="0">Desligado (Bancada / teste rápido)</option>
-              <option value="1">Ligado (Exige código rotativo de 4 dígitos)</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Expiração do Pix (minutos)</label>
-            <input id="sPixExpire" type="number" min="2" max="60" step="1" />
-          </div>
-          <div class="field">
-            <label>Máximo de páginas por pedido</label>
-            <input id="sMaxPages" type="number" min="1" max="2500" step="1" />
-          </div>
-          <div class="field">
-            <label>Limite de toner por página (%, 0 = desligado)</label>
-            <input id="sMaxInk" type="number" min="0" max="100" step="5" />
-          </div>
-        </div>
-        <div class="row" style="margin-top:12px;">
-          <div class="field">
-            <label>Modo Manutenção (bloqueia novos pedidos no celular)</label>
-            <select id="sMaintMode">
-              <option value="0">Desligado (Totem operando normalmente)</option>
-              <option value="1">Ligado (Exibe "Totem em manutenção")</option>
-            </select>
-          </div>
-          <div class="field" style="flex:2;">
-            <label>WhatsApp de Suporte (DDD + número ou link wa.me — opcional)</label>
-            <input id="sSupportWa" type="text" placeholder="Ex.: 5511999998888 ou https://wa.me/5511999998888" />
-          </div>
-        </div>
-        <div class="row" style="margin-top:12px;">
-          <div class="field" style="flex:2;">
-            <label>Telegram Bot Token (opcional — alertas de golpe/falha/toner e resumo 19h)</label>
-            <input id="sTgToken" type="password" placeholder="123456:ABC-DEF..." />
-          </div>
-          <div class="field">
-            <label>Telegram Chat ID</label>
-            <input id="sTgChat" type="text" placeholder="Ex.: 987654321" />
-          </div>
-          <div class="field">
-            <label>Chat ID da loja (papel, tampa, atolamento)</label>
-            <input id="sTgStore" type="text" placeholder="Vazio = envia para o seu" />
-          </div>
-          <div class="field" style="flex:2;">
-            <label>Monitor externo (URL https de "sinal de vida", opcional)</label>
-            <input id="sHeartbeat" type="password" autocomplete="off" />
-          </div>
-          <button id="btnTestTg" type="button" class="btn secondary" onclick="testTelegramAlert()">Testar Telegram</button>
-          <button class="btn" style="padding:11px 24px;" onclick="saveSettings()">Salvar Tudo</button>
-        </div>
-      </div>
+      <section class="card stack">
+        <h2>Acesso da loja</h2>
+        <p class="muted">Envie o link e o PIN da loja para o dono do ponto ver ganhos e avisos. Ele não mexe na parte técnica.</p>
+        <a id="partnerLink" class="link" href="/parceiro" target="_blank" rel="noopener">/parceiro</a>
+        <div class="row"><button class="btn secondary" onclick="copyText(lastPartnerUrl, 'Link copiado')">Copiar link</button></div>
+      </section>
     </div>
   </div>
 
-  <div id="toast" class="toast">Salvo!</div>
+  <div id="tabHistory" class="stack hidden">
+    <section class="card">
+      <h2 id="histTitle">Pedidos</h2>
+      <table>
+        <thead><tr><th>Data</th><th>Serviço e arquivo</th><th>Páginas</th><th>Valor</th><th>Situação</th><th>Contador</th></tr></thead>
+        <tbody id="jobsTable"></tbody>
+      </table>
+    </section>
+    <section class="card">
+      <h2>Folhas que saíram sem pedido</h2>
+      <table>
+        <thead><tr><th>Quando</th><th>Contador antes</th><th>Contador depois</th><th>Folhas</th><th>Detalhe</th></tr></thead>
+        <tbody id="devTable"></tbody>
+      </table>
+    </section>
+  </div>
 
-  <script src="/static/admin.js?v=__ASSET_V__"></script>
+  <div id="tabSettings" class="stack hidden" oninput="markDirty(true)">
+    <div class="nav" id="secBar" role="group" aria-label="Assunto">
+      <button class="nav-btn active" data-s="precos" onclick="setSec('precos')">Preços</button>
+      <button class="nav-btn" data-s="pix" onclick="setSec('pix')">Pix</button>
+      <button class="nav-btn" data-s="impressora" onclick="setSec('impressora')">Impressora</button>
+      <button class="nav-btn" data-s="protecao" onclick="setSec('protecao')">Proteções</button>
+      <button class="nav-btn" data-s="avisos" onclick="setSec('avisos')">Avisos</button>
+    </div>
+  <section class="card" data-sec="precos">
+    <h2>Preços e repasse</h2>
+    <div class="form-grid">
+      <div class="field"><label for="sP1">Primeira página, preto e branco (R$)</label><input id="sP1" type="number" step="0.05" min="0.01" autocomplete="off" /></div>
+      <div class="field"><label for="sP2">Página extra, preto e branco (R$)</label><input id="sP2" type="number" step="0.05" min="0" autocomplete="off" /></div>
+      <div class="field"><label for="sP1Color">Primeira página colorida (R$)</label><input id="sP1Color" type="number" step="0.05" min="0.01" autocomplete="off" /></div>
+      <div class="field"><label for="sP2Color">Página extra colorida (R$)</label><input id="sP2Color" type="number" step="0.05" min="0" autocomplete="off" /></div>
+      <div class="field"><label for="sPScan">Digitalizar, por página (R$)</label><input id="sPScan" type="number" step="0.05" min="0.01" autocomplete="off" /></div>
+      <div class="field"><label for="sShare">Parte da loja (%)</label><input id="sShare" type="number" step="1" min="0" max="100" autocomplete="off" /></div>
+    </div>
+  </section>
+  <section class="card hidden" data-sec="pix">
+    <h2>Recebimento por Pix</h2>
+    <div class="form-grid">
+      <div class="field"><label for="sPixMode">Quem recebe</label><select id="sPixMode" onchange="toggleGatewayBoxes()"><option value="MOCK">Modo teste (não cobra)</option><option value="MERCADO_PAGO">Mercado Pago</option><option value="INTER_PJ">Banco Inter PJ</option></select><small>Nos dois bancos, a devolução ao cliente é automática.</small></div>
+      <div class="field"><label for="sPixExpire">Prazo para pagar (minutos)</label><input id="sPixExpire" type="number" min="2" max="60" step="1" autocomplete="off" /></div>
+    </div>
+    <div class="form-grid hidden" id="boxMP">
+      <div class="field"><label for="sMpToken">Access Token</label><input id="sMpToken" type="password" autocomplete="off" /><small>Começa com APP_USR-</small></div>
+      <div class="field"><label for="sMpEmail">E-mail padrão do pagador</label><input id="sMpEmail" type="text" autocomplete="off" /></div>
+    </div>
+    <div class="form-grid hidden" id="boxInter">
+      <div class="field"><label for="sInterId">Client ID</label><input id="sInterId" type="text" autocomplete="off" /></div>
+      <div class="field"><label for="sInterSecret">Client Secret</label><input id="sInterSecret" type="password" autocomplete="off" /></div>
+      <div class="field"><label for="sInterKey">Chave Pix PJ</label><input id="sInterKey" type="text" autocomplete="off" /></div>
+      <div class="field"><label for="sInterCert">Certificado (.crt)</label><input id="sInterCert" type="text" autocomplete="off" /></div>
+      <div class="field"><label for="sInterKeyFile">Chave privada (.key)</label><input id="sInterKeyFile" type="text" autocomplete="off" /></div>
+    </div>
+  </section>
+  <section class="card hidden" data-sec="impressora">
+    <h2>Impressora e rede</h2>
+    <div class="form-grid">
+      <div class="field"><label for="sName">Nome do ponto</label><input id="sName" type="text" autocomplete="off" /><small>Aparece para o cliente.</small></div>
+      <div class="field"><label for="sId">Código da máquina</label><input id="sId" type="text" autocomplete="off" /></div>
+      <div class="field"><label for="sIp">IP da impressora</label><input id="sIp" type="text" placeholder="Ex.: 192.168.0.50" autocomplete="off" /></div>
+      <div class="field"><label for="sComm">Senha de leitura SNMP</label><input id="sComm" type="text" autocomplete="off" /><small>Normalmente é public.</small></div>
+      <div class="field"><label for="sCommWrite">Senha de escrita SNMP</label><input id="sCommWrite" type="password" autocomplete="off" /><small>Opcional. Permite reiniciar à distância.</small></div>
+      <div class="field"><label for="sSupportsColor">Imprime colorido?</label><select id="sSupportsColor"><option value="0">Não</option><option value="1">Sim</option></select></div>
+      <div class="field"><label for="sProto">Forma de envio</label><select id="sProto"><option value="ipp">IPP, porta 631</option><option value="raw9100">TCP 9100</option></select></div>
+      <div class="field"><label for="sDuplexMode">Frente e verso no contador</label><select id="sDuplexMode"><option value="per_face">Soma 2 por folha</option><option value="per_sheet">Soma 1 por folha</option></select><small>Errar aqui causa devolução indevida. Confira imprimindo um teste.</small></div>
+      <div class="field"><label for="sKeepAwake">Manter acordada das 8h às 23h?</label><select id="sKeepAwake"><option value="0">Não</option><option value="1">Sim</option></select></div>
+      <div class="field"><label for="sUrl">Endereço público do QR Code</label><input id="sUrl" type="text" placeholder="https://" autocomplete="off" /><small>Vazio usa um endereço temporário, que muda a cada reinício.</small></div>
+    </div>
+    <div class="row" style="margin-top:1rem">
+      <button id="btnProbePrinter" type="button" class="btn secondary" onclick="probePrinterIp()">Testar conexão</button>
+      <button type="button" class="btn danger-btn" onclick="restartPrinter()">Reiniciar impressora</button>
+    </div>
+    <p id="probeResult" role="status" style="margin-top:.75rem"></p>
+  </section>
+  <section class="card hidden" data-sec="protecao">
+    <h2>Proteções e senhas</h2>
+    <div class="form-grid">
+      <div class="field"><label for="sPin">PIN do técnico</label><input id="sPin" type="text" autocomplete="off" /><small>Para cobrar de verdade, use 6 ou mais caracteres.</small></div>
+      <div class="field"><label for="sPartnerPin">PIN da loja</label><input id="sPartnerPin" type="text" autocomplete="off" /></div>
+      <div class="field"><label for="sReqScanCode">Pedir código da tela para usar o scanner?</label><select id="sReqScanCode"><option value="0">Não</option><option value="1">Sim</option></select><small>Impede que alguém de longe acione a máquina.</small></div>
+      <div class="field"><label for="sAllowFlatbed">Liberar o vidro do scanner?</label><select id="sAllowFlatbed"><option value="0">Não, só a entrada de cima</option><option value="1">Sim, vidro e entrada de cima</option></select></div>
+      <div class="field"><label for="sMaxPages">Máximo de páginas por pedido</label><input id="sMaxPages" type="number" min="1" max="2500" step="1" autocomplete="off" /></div>
+      <div class="field"><label for="sMaxInk">Máximo de toner por página (%)</label><input id="sMaxInk" type="number" min="0" max="100" step="5" autocomplete="off" /><small>Recusa páginas quase todas pretas. 0 desliga.</small></div>
+      <div class="field"><label for="sMaintMode">Fechar o totem para clientes?</label><select id="sMaintMode"><option value="0">Não, atender normalmente</option><option value="1">Sim, mostrar “em manutenção”</option></select></div>
+    </div>
+  </section>
+  <section class="card hidden" data-sec="avisos">
+    <h2>Avisos e ajuda</h2>
+    <div class="form-grid">
+      <div class="field"><label for="sSupportWa">WhatsApp de ajuda ao cliente</label><input id="sSupportWa" type="text" autocomplete="off" /><small>DDD e número, ou link wa.me.</small></div>
+      <div class="field"><label for="sTgToken">Token do bot do Telegram</label><input id="sTgToken" type="password" autocomplete="off" /></div>
+      <div class="field"><label for="sTgChat">Seu chat no Telegram</label><input id="sTgChat" type="text" autocomplete="off" /><small>Falhas, tentativas de golpe e resumo das 19h.</small></div>
+      <div class="field"><label for="sTgStore">Chat da loja no Telegram</label><input id="sTgStore" type="text" autocomplete="off" /><small>Papel, tampa e atolamento. Vazio envia para o seu.</small></div>
+      <div class="field"><label for="sHeartbeat">Monitor externo</label><input id="sHeartbeat" type="password" autocomplete="off" /><small>Opcional. Endereço https que avisa se o computador desligar.</small></div>
+    </div>
+    <button id="btnTestTg" type="button" class="btn secondary" style="margin-top:1rem" onclick="testTelegramAlert()">Salvar e testar Telegram</button>
+  </section>
+    <div class="savebar">
+      <span id="saveState" class="muted" role="status">Tudo salvo</span>
+      <button class="btn" onclick="saveSettings()">Salvar</button>
+    </div>
+  </div>
+</main>
+<div id="toast" class="toast" role="status"></div>
+<script src="/static/admin.js?v=__ASSET_V__"></script>
 </body>
 </html>

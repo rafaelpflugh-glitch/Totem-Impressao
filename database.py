@@ -256,6 +256,13 @@ def recover_stuck_jobs() -> int:
         return int(sent.rowcount or 0) + int(refund.rowcount or 0)
 
 
+def get_pix_expire_minutes() -> int:
+    try:
+        return max(2, int(get_setting("pix_expire_minutes", "10") or 10))
+    except ValueError:
+        return 10
+
+
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

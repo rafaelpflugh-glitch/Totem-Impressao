@@ -19,8 +19,8 @@ CLIENT_MANIFEST_JSON: Dict[str, Any] = {
     "scope": "/",
     "display": "standalone",
     "orientation": "portrait",
-    "background_color": "#090b10",
-    "theme_color": "#090b10",
+    "background_color": "#F1F5F3",
+    "theme_color": "#F1F5F3",
     "lang": "pt-BR",
     "categories": ["utilities", "productivity"],
     "icons": _PWA_ICONS,
@@ -57,8 +57,8 @@ MANIFEST_JSON: Dict[str, Any] = {
     "start_url": "/admin",
     "scope": "/",
     "display": "standalone",
-    "background_color": "#090b10",
-    "theme_color": "#090b10",
+    "background_color": "#F1F5F3",
+    "theme_color": "#F1F5F3",
     "icons": _PWA_ICONS,
 }
 
@@ -68,12 +68,12 @@ PARTNER_MANIFEST_JSON: Dict[str, Any] = {
     "start_url": "/parceiro",
     "scope": "/",
     "display": "standalone",
-    "background_color": "#090b10",
-    "theme_color": "#090b10",
+    "background_color": "#F1F5F3",
+    "theme_color": "#F1F5F3",
     "icons": _PWA_ICONS,
 }
 
-SERVICE_WORKER_JS = r"""const CACHE_NAME = "printfacil-pwa-v2";
+SERVICE_WORKER_JS = r"""const CACHE_NAME = "printfacil-pwa-v3";
 const STATIC_ASSETS = [
   "/icon-192.png",
   "/icon-512.png",
@@ -86,17 +86,17 @@ const OFFLINE_HTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#090b10" />
+  <meta name="theme-color" content="#F1F5F3" />
   <title>Sem conexão — PrintFácil</title>
   <style>
     body { margin:0; min-height:100vh; display:grid; place-items:center; padding:24px;
       font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
-      background:#090b10; color:#f3f6fc; text-align:center; }
-    .box { max-width:340px; background:#12161f; border:1px solid rgba(255,255,255,0.1);
+      background:#F1F5F3; color:#10201B; text-align:center; }
+    .box { max-width:340px; background:#fff; border:1px solid #D3DDD8;
       border-radius:16px; padding:24px; }
     h1 { font-size:1.15rem; margin:0 0 8px; }
-    p { font-size:0.88rem; color:#8f9bb3; margin:0 0 18px; line-height:1.45; }
-    button { background:#10b981; color:#fff; border:none; border-radius:10px;
+    p { font-size:0.88rem; color:#4C5E57; margin:0 0 18px; line-height:1.45; }
+    button { background:#08734F; color:#fff; border:none; border-radius:10px;
       padding:12px 20px; font-weight:700; font-size:0.95rem; cursor:pointer; width:100%; }
   </style>
 </head>
