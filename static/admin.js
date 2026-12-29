@@ -125,6 +125,9 @@ async function loadSettings() {
   document.getElementById("sMaintMode").value = (s.maintenance_mode === "1" || s.machine_mode === "MAINTENANCE") ? "1" : "0";
   document.getElementById("sSupportWa").value = s.support_whatsapp || "";
   document.getElementById("sPixExpire").value = s.pix_expire_minutes || "10";
+  document.getElementById("sTgStore").value = s.partner_telegram_chat_id || "";
+  document.getElementById("sHeartbeat").value = s.heartbeat_url || "";
+  document.getElementById("sCommWrite").value = s.snmp_write_community || "";
   document.getElementById("sMaxPages").value = s.max_pages_per_order || "100";
   document.getElementById("sMaxInk").value = s.max_ink_coverage_pct || "75";
   document.getElementById("sTgToken").value = s.telegram_bot_token || "";
@@ -164,6 +167,9 @@ async function saveSettings() {
     maintenance_mode: document.getElementById("sMaintMode").value,
     support_whatsapp: document.getElementById("sSupportWa").value.trim(),
     pix_expire_minutes: document.getElementById("sPixExpire").value || "10",
+    partner_telegram_chat_id: document.getElementById("sTgStore").value.trim(),
+    heartbeat_url: document.getElementById("sHeartbeat").value.trim(),
+    snmp_write_community: document.getElementById("sCommWrite").value.trim(),
     max_pages_per_order: document.getElementById("sMaxPages").value || "100",
     max_ink_coverage_pct: document.getElementById("sMaxInk").value || "75",
     telegram_bot_token: document.getElementById("sTgToken").value.trim(),
@@ -241,6 +247,13 @@ async function probePrinterIp() {
   } finally {
     btn.disabled = false; btn.textContent = "Detectar SNMP";
   }
+}
+
+async function restartPrinter() {
+  if (!confirm("Reiniciar a impressora agora? O que estiver na fila dela será apagado.")) return;
+  const res = await apiAdmin("/api/admin/restart-printer", { method: "POST" });
+  const d = await res.json();
+  showToast(d.message || d.detail || "Concluído", !d.ok);
 }
 
 async function printTestPage() {

@@ -48,3 +48,15 @@ CIRCUIT_BREAKER_WINDOW_MINUTES = 120
 MAX_TMP_BYTES = 2 * 1024 * 1024 * 1024  # teto de disco para arquivos temporários (2 GB)
 MAX_PARALLEL_CONVERSIONS = 2          # fotos grandes usam muita memória
 BACKUPS_TO_KEEP = 14
+
+# --- Autonomia (o totem fica no cliente: tudo que der se resolve sem visita) ---
+RETAINED_RESET_AFTER_MINUTES = 10     # reinicia a impressora pela rede, se configurado
+RETAINED_MAX_MINUTES = 120            # sem solução até aqui: devolve o dinheiro do cliente
+REFUND_RETRY_MINUTES = (1, 5, 15, 30, 60)  # depois repete a cada 60 min
+REFUND_RETRY_MAX_ATTEMPTS = 75          # ~3 dias; conta tentativas, não relógio, para resistir a um feriado sem energia
+REFUND_ALERT_ATTEMPT = 4              # só chama o técnico se persistir
+BREAKER_COOLDOWN_MINUTES = (15, 60, 240)   # pausa cresce a cada recaída em 24 h
+BLOCKED_ALERT_AFTER_S = 120.0         # papel/tampa/atolamento parado: avisa a loja
+PRINTER_SEARCH_INTERVAL_S = 600.0     # impressora mudou de IP: procura na rede
+HEARTBEAT_INTERVAL_S = 300.0
+HEALTH_STALE_S = 600.0                # laço interno travado: o supervisor reinicia

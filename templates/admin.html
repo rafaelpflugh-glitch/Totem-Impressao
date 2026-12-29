@@ -243,6 +243,8 @@
           <div class="field"><label>ID da Máquina</label><input id="sId" type="text" /></div>
           <div class="field"><label>IP da Impressora</label><input id="sIp" type="text" placeholder="Ex.: 192.168.14.xxx" /></div>
           <div class="field"><label>Community SNMP</label><input id="sComm" type="text" /></div>
+          <div class="field"><label>Community SNMP de escrita (reinício remoto, opcional)</label><input id="sCommWrite" type="password" autocomplete="off" /></div>
+          <button type="button" class="btn secondary" onclick="restartPrinter()">Reiniciar impressora</button>
           <button id="btnProbePrinter" type="button" class="btn accent-btn" onclick="probePrinterIp()">Detectar SNMP</button>
         </div>
         <div id="probeResult" style="margin-top:10px; font-size:0.83rem; color:var(--muted);"></div>
@@ -336,6 +338,14 @@
           <div class="field">
             <label>Telegram Chat ID</label>
             <input id="sTgChat" type="text" placeholder="Ex.: 987654321" />
+          </div>
+          <div class="field">
+            <label>Chat ID da loja (papel, tampa, atolamento)</label>
+            <input id="sTgStore" type="text" placeholder="Vazio = envia para o seu" />
+          </div>
+          <div class="field" style="flex:2;">
+            <label>Monitor externo (URL https de "sinal de vida", opcional)</label>
+            <input id="sHeartbeat" type="password" autocomplete="off" />
           </div>
           <button id="btnTestTg" type="button" class="btn secondary" onclick="testTelegramAlert()">Testar Telegram</button>
           <button class="btn" style="padding:11px 24px;" onclick="saveSettings()">Salvar Tudo</button>

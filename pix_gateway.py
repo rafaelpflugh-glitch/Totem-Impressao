@@ -156,14 +156,25 @@ class MercadoPagoPixGateway(PixGateway):
         return PixStatus(state=status, e2e_id=str(data.get("id", "")))
 
     def refund(self, txid: str, e2e_id: str, amount: float, reason: str) -> PixRefund:
+        cents = round(float(amount) * 100)
+        key = f"totem-refund-{txid}-{cents}"
         try:
+            # O que já foi devolvido? Evita estorno em dobro e permite chave nova numa nova tentativa
+            # (a mesma chave repetiria para sempre a recusa anterior, ex.: saldo insuficiente).
+            prev = requests.get(f"{self.BASE}/payments/{txid}/refunds", headers=self._headers(), timeout=10)
+            if prev.status_code == 200 and isinstance(prev.json(), list):
+                valid = [
+                    r for r in prev.json()
+                    if str(r.get("status") or "").lower() not in ("rejected", "cancelled")
+                ]
+                if round(sum(float(r.get("amount") or 0) for r in valid) * 100) >= cents:
+                    return PixRefund(success=True, message=f"Estorno de R$ {amount:.2f} já constava no Mercado Pago.")
+                key += f"-{int(time.time() // 60)}"
             resp = requests.post(
                 f"{self.BASE}/payments/{txid}/refunds",
                 # Sem "amount" o Mercado Pago devolve o pagamento INTEIRO
                 json={"amount": round(float(amount), 2)},
-                headers=self._headers(
-                    idempotency_key=f"totem-refund-{txid}-{round(float(amount) * 100)}"
-                ),
+                headers=self._headers(idempotency_key=key),
                 timeout=15,
             )
             if resp.status_code in (200, 201):
@@ -320,20 +331,22 @@ class InterPJPixGateway(PixGateway):
                     message="e2eId do pagamento não encontrado para devolução no Inter PJ.",
                 )
 
-            dev_id = f"DEV{txid}"[:35]
-            dev_url = f"{self.BASE}/pix/v2/pix/{target_e2e}/devolucao/{dev_id}"
-            resp = requests.put(
-                dev_url,
-                json={"valor": f"{round(float(amount), 2):.2f}"},
-                headers=self._headers(),
-                cert=self._cert,
-                timeout=15,
-            )
-            if resp.status_code not in (200, 201):
-                # A tentativa anterior pode ter funcionado e só a resposta ter se perdido
-                prev = requests.get(dev_url, headers=self._headers(), cert=self._cert, timeout=12)
+            # Um ID recusado (NAO_REALIZADO) não pode ser reutilizado: parte para o próximo
+            for prefix in ("DEV", "DV2", "DV3", "DV4", "DV5", "DV6"):
+                dev_url = f"{self.BASE}/pix/v2/pix/{target_e2e}/devolucao/{prefix}{txid}"[:400]
+                args = {"headers": self._headers(), "cert": self._cert}
+                prev = requests.get(dev_url, timeout=12, **args)
                 if prev.status_code == 200:
-                    resp = prev
+                    if str(prev.json().get("status") or "").upper() == "NAO_REALIZADO":
+                        continue
+                    resp = prev  # tentativa anterior funcionou e só a resposta tinha se perdido
+                else:
+                    resp = requests.put(
+                        dev_url, json={"valor": f"{round(float(amount), 2):.2f}"}, timeout=15, **args
+                    )
+                break
+            else:
+                return PixRefund(success=False, message="Inter PJ recusou a devolução repetidas vezes.")
             if resp.status_code in (200, 201):
                 if str(resp.json().get("status") or "").upper() == "NAO_REALIZADO":
                     return PixRefund(

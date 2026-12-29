@@ -134,6 +134,76 @@ def _build_low_supply_alerts(snap: PrinterSnapshot, threshold: int = LOW_SUPPLY_
     return alerts_list
 
 
+def _partner_friendly_status(
+    machine_mode: str, printing_busy: bool, snap: PrinterSnapshot
+) -> Dict[str, str]:
+    """Traduz flags técnicas SNMP para avisos claros para o pessoal da loja."""
+    if machine_mode == "MAINTENANCE":
+        return {
+            "level": "warn",
+            "title": "Em manutenção técnica",
+            "detail": "O totem está pausado pelo suporte técnico e volta em breve.",
+        }
+    if printing_busy:
+        return {
+            "level": "ok",
+            "title": "Imprimindo pedido agora",
+            "detail": "Um cliente acabou de pagar via Pix e o documento está saindo.",
+        }
+    if not snap.online:
+        return {
+            "level": "err",
+            "title": "Impressora sem conexão",
+            "detail": "Verifique se a máquina está ligada na tomada e com o cabo de rede conectado.",
+        }
+
+    flags = set(snap.error_flags or [])
+    if flags & {"noPaper", "inputTrayEmpty", "inputTrayMissing"} or "sem papel" in snap.block_reason.lower():
+        return {
+            "level": "warn",
+            "title": "Repor papel A4 na bandeja",
+            "detail": "A bandeja está aberta ou vazia. Basta abastecer com sulfite A4 e fechar.",
+        }
+    if "doorOpen" in flags:
+        return {
+            "level": "warn",
+            "title": "Tampa da impressora aberta",
+            "detail": "Feche firmemente a tampa frontal/traseira para o totem voltar a atender.",
+        }
+    if "jammed" in flags:
+        return {
+            "level": "err",
+            "title": "Papel enroscado",
+            "detail": "Retire a folha presa com cuidado ou avise o suporte técnico.",
+        }
+    if flags & {"noToner", "markerSupplyMissing"}:
+        return {
+            "level": "err",
+            "title": "Toner / Suprimento no fim",
+            "detail": "Avise o técnico para realizar a troca do cartucho.",
+        }
+    if not snap.can_accept_job:
+        return {
+            "level": "err",
+            "title": "Atenção técnica necessária",
+            "detail": "A máquina pausou automaticamente por segurança. Avise o técnico.",
+        }
+
+    low = _build_low_supply_alerts(snap)
+    if low:
+        return {
+            "level": "ok",
+            "title": "Operando normalmente (Suprimento baixo em breve)",
+            "detail": "O totem está atendendo normalmente. O técnico já foi avisado para repor insumo.",
+        }
+
+    return {
+        "level": "ok",
+        "title": "Totem operando normalmente",
+        "detail": "Pronto para receber impressões, xerox e digitalizações via Pix.",
+    }
+
+
 def require_admin(x_admin_pin: Optional[str], request: Optional[Request] = None) -> None:
     ip = security.get_client_ip(request) if request else "local"
     security.pin_guard.assert_not_locked("admin", ip)

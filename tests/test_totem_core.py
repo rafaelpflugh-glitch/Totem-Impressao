@@ -669,6 +669,7 @@ class TestAuditFixes(unittest.TestCase):
              patch.object(db, "get_settings", return_value={"pix_mode": "MOCK"}), \
              patch.object(db, "get_job", return_value=partial_err_job), \
              patch.object(db, "update_job"), \
+             patch.object(db, "update_job_if_status", return_value=True), \
              patch.object(totem_app, "refund_with_retry", return_value=fake_res) as mock_ref:
             out = totem_app.admin_retry_refund("j2", _fake_request("10.0.0.2"), x_admin_pin="1234")
         self.assertTrue(out["ok"])

@@ -11,14 +11,14 @@ LOG_BACKUP_COUNT = 5
 _configured = False
 
 
-def setup_logging(level: int = logging.INFO) -> None:
-    """Configura logging rotativo em logs/totem.log (5 MB x 5 backups) + console."""
+def setup_logging(level: int = logging.INFO, filename: str = "totem.log") -> None:
+    """Configura logging rotativo em logs/<filename> (5 MB x 5 backups) + console."""
     global _configured
     if _configured:
         return
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    log_file = LOGS_DIR / "totem.log"
+    log_file = LOGS_DIR / filename
 
     formatter = logging.Formatter(LOG_FORMAT)
 

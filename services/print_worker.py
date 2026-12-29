@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 import alerts
 import database as db
+from config import REFUND_ALERT_ATTEMPT
 from logger import get_logger
 from pix_gateway import PixRefund, get_pix_gateway, refund_with_retry, settings_for_job
 from printer_io import print_pdf_and_audit
@@ -42,7 +43,8 @@ def refund_job(job: Dict[str, Any], amount: float, reason: str, note: str, **fie
     job_id = job["id"]
     amount = round(float(amount), 2)
     # Gravado antes: se o processo cair no meio, o reenvio usa exatamente o mesmo valor
-    db.update_job(job_id, refund_amount=amount)
+    attempts = int((db.get_job(job_id) or {}).get("refund_attempts") or 0) + 1
+    db.update_job(job_id, refund_amount=amount, refund_attempts=attempts)
     try:
         gw = resolve_runtime("get_pix_gateway", get_pix_gateway)(settings_for_job(db.get_settings(), job))
         refund = resolve_runtime("refund_with_retry", refund_with_retry)(
@@ -65,12 +67,15 @@ def refund_job(job: Dict[str, Any], amount: float, reason: str, note: str, **fie
         logger.info("job=%s estorno R$ %.2f OK (%s)", job_id, amount, reason)
     else:
         logger.error("job=%s REFUND_ERROR valor=%.2f: %s", job_id, amount, refund.message)
-        alerts.send_alert(
-            f"refund_error_{job_id}",
-            "🚨 REFUND_ERROR (estorno Pix falhou)",
-            f"Pedido #{job_id} — R$ {amount:.2f} | {refund.message}",
-            force=True,
-        )
+        # As primeiras falhas (internet, banco fora) se resolvem na repetição automática
+        if attempts == REFUND_ALERT_ATTEMPT or attempts % 24 == 0:
+            alerts.send_alert(
+                f"refund_error_{job_id}",
+                "🚨 Estorno Pix não está passando",
+                f"Pedido #{job_id} — R$ {amount:.2f}, {attempts} tentativas | {refund.message} "
+                "O sistema continua tentando. Confira saldo e credenciais do gateway.",
+                force=True,
+            )
     return refund
 
 
@@ -117,16 +122,12 @@ def _execute_print_job(job_id: str) -> None:
             # Já tinha ido para a impressora: o contador decide
             db.update_job_if_status(job_id, "PRINTING", status="RETAINED", message=f"Erro interno: {exc}")
             return
+        # Nunca chegou à impressora: devolve por inteiro, sem depender de ninguém
         for status in ("PAID", "PRINTING"):
-            if db.update_job_if_status(
-                job_id, status, status="PENDING_AUDIT", message=f"Erro interno na execução: {exc}"
-            ):
-                alerts.send_alert(
-                    f"pending_audit_{job_id}",
-                    "🚨 PENDING_AUDIT (erro interno)",
-                    f"Pedido #{job_id} foi pago e não concluiu. Resolva em /admin > Histórico.",
-                    force=True,
-                )
+            if db.update_job_if_status(job_id, status, status="REFUNDING"):
+                job = db.get_job(job_id)
+                refund_job(job, float(job["amount"]), "INTERNAL_ERROR", f"Erro interno antes de imprimir: {exc}")
+                return
 
 
 def _run_paid_job(job_id: str) -> None:

@@ -23,11 +23,13 @@ import ui
 from logger import get_logger
 from printer_io import print_pdf_and_audit
 from services import state as st
+from services.autonomy import refund_due
 from services.maintenance import set_maintenance
-from services.print_worker import calc_proportional_refund, expected_counter_delta, print_lock, refund_job
+from services.print_worker import print_lock, refund_job
 from services.state import (
     _build_low_supply_alerts,
     _load_font,
+    _partner_friendly_status,
     build_qr_svg,
     get_effective_base_url,
     get_tmp_dir,
@@ -37,13 +39,13 @@ from services.state import (
     require_partner,
 )
 from services.watchdog import _refresh_snapshot
-from snmp_monitor import PrinterSnapshot, read_printer_snapshot
+from snmp_monitor import PrinterSnapshot, read_printer_snapshot, restart_printer
 
 router = APIRouter()
 logger = get_logger(__name__)
 _refund_lock = threading.Lock()  # clique duplo no painel não dispara dois estornos
 
-SECRET_KEYS = ("mp_access_token", "inter_client_secret", "telegram_bot_token")
+SECRET_KEYS = ("mp_access_token", "inter_client_secret", "telegram_bot_token", "snmp_write_community", "heartbeat_url")
 SECRET_MASK = "••••••••"
 _CHOICES = {
     "pix_mode": {"MOCK", "MERCADO_PAGO", "INTER_PJ"},
@@ -73,6 +75,9 @@ def _validate_settings(clean: Dict[str, Any], current: Dict[str, str]) -> None:
         raise HTTPException(400, "ID da máquina: use apenas letras, números, hífen e sublinhado.")
     if clean.get("public_base_url") and not re.fullmatch(r"https?://[^\s/]+(/\S*)?", clean["public_base_url"]):
         raise HTTPException(400, "A URL pública deve começar com https://")
+
+    if clean.get("heartbeat_url") and not re.fullmatch(r"https://[^\s/]+/\S*", clean["heartbeat_url"]):
+        raise HTTPException(400, "A URL do monitor externo deve começar com https://")
 
     final = {**current, **clean}
     if final.get("pix_mode", "MOCK") != "MOCK":
@@ -324,76 +329,6 @@ def generate_qr_poster_pdf(settings: Dict[str, str], client_url: str) -> bytes:
     return buf.getvalue()
 
 
-def _partner_friendly_status(
-    machine_mode: str, printing_busy: bool, snap: PrinterSnapshot
-) -> Dict[str, str]:
-    """Traduz flags técnicas SNMP para avisos claros para o pessoal da loja."""
-    if machine_mode == "MAINTENANCE":
-        return {
-            "level": "warn",
-            "title": "Em manutenção técnica",
-            "detail": "O totem está pausado pelo suporte técnico e volta em breve.",
-        }
-    if printing_busy:
-        return {
-            "level": "ok",
-            "title": "Imprimindo pedido agora",
-            "detail": "Um cliente acabou de pagar via Pix e o documento está saindo.",
-        }
-    if not snap.online:
-        return {
-            "level": "err",
-            "title": "Impressora sem conexão",
-            "detail": "Verifique se a máquina está ligada na tomada e com o cabo de rede conectado.",
-        }
-
-    flags = set(snap.error_flags or [])
-    if flags & {"noPaper", "inputTrayEmpty", "inputTrayMissing"} or "sem papel" in snap.block_reason.lower():
-        return {
-            "level": "warn",
-            "title": "Repor papel A4 na bandeja",
-            "detail": "A bandeja está aberta ou vazia. Basta abastecer com sulfite A4 e fechar.",
-        }
-    if "doorOpen" in flags:
-        return {
-            "level": "warn",
-            "title": "Tampa da impressora aberta",
-            "detail": "Feche firmemente a tampa frontal/traseira para o totem voltar a atender.",
-        }
-    if "jammed" in flags:
-        return {
-            "level": "err",
-            "title": "Papel enroscado",
-            "detail": "Retire a folha presa com cuidado ou avise o suporte técnico.",
-        }
-    if flags & {"noToner", "markerSupplyMissing"}:
-        return {
-            "level": "err",
-            "title": "Toner / Suprimento no fim",
-            "detail": "Avise o técnico para realizar a troca do cartucho.",
-        }
-    if not snap.can_accept_job:
-        return {
-            "level": "err",
-            "title": "Atenção técnica necessária",
-            "detail": "A máquina pausou automaticamente por segurança. Avise o técnico.",
-        }
-
-    low = _build_low_supply_alerts(snap)
-    if low:
-        return {
-            "level": "ok",
-            "title": "Operando normalmente (Suprimento baixo em breve)",
-            "detail": "O totem está atendendo normalmente. O técnico já foi avisado para repor insumo.",
-        }
-
-    return {
-        "level": "ok",
-        "title": "Totem operando normalmente",
-        "detail": "Pronto para receber impressões, xerox e digitalizações via Pix.",
-    }
-
-
 # --- Páginas Admin & Parceiro ---
 @router.get("/admin", response_class=HTMLResponse)
 def admin_page() -> str:
@@ -468,6 +403,9 @@ def admin_save_settings(
         "max_ink_coverage_pct",
         "telegram_bot_token",
         "telegram_chat_id",
+        "partner_telegram_chat_id",
+        "heartbeat_url",
+        "snmp_write_community",
     }
     clean = {
         k: str(v if v is not None else "").strip()
@@ -540,6 +478,27 @@ def admin_probe_printer(
         raise HTTPException(400, "Informe o IP da impressora.")
     snap = read_printer_snapshot(ip=ip, community=req.community.strip() or "public")
     return asdict(snap)
+
+
+@router.post("/api/admin/restart-printer")
+def admin_restart_printer(
+    request: Request,
+    x_admin_pin: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    """Reinicia a impressora à distância, para evitar uma visita só para desligar e ligar."""
+    require_admin(x_admin_pin, request=request)
+    s = db.get_settings()
+    community = s.get("snmp_write_community", "").strip()
+    if not community:
+        raise HTTPException(400, "Configure a community SNMP de escrita para usar este recurso.")
+    if not print_lock.acquire(blocking=False):
+        raise HTTPException(409, "Há um pedido imprimindo agora. Tente em instantes.")
+    try:
+        ok = restart_printer(s["printer_ip"].strip(), community)
+    finally:
+        print_lock.release()
+    logger.warning("Reinício remoto da impressora pelo painel: %s", ok)
+    return {"ok": ok, "message": "Impressora reiniciando." if ok else "A impressora recusou o comando."}
 
 
 @router.post("/api/admin/test-page")
@@ -680,26 +639,13 @@ def admin_retry_refund(
                 409,
                 f"Reenvio de estorno permitido apenas para REFUND_ERROR (atual: {job['status']}).",
             )
-        amount = _refund_due(job)
+        amount = refund_due(job)
         if amount <= 0:
             raise HTTPException(409, "Todas as páginas deste pedido já foram contabilizadas.")
+        if not db.update_job_if_status(job_id, "REFUND_ERROR", status="REFUNDING"):
+            raise HTTPException(409, "Este estorno já está sendo processado.")
         res = refund_job(job, amount, "ADMIN_RETRY", f"[Reenvio R$ {amount:.2f}]")
     return {"ok": res.success, "message": res.message}
-
-
-def _refund_due(job: Dict[str, Any]) -> float:
-    """Valor a devolver: o da tentativa anterior ou, se não houver, o proporcional ao contador."""
-    if job.get("refund_amount") is not None:
-        return round(float(job["refund_amount"]), 2)
-    delta = int(job.get("actual_delta") or 0)
-    if delta <= 0:
-        return round(float(job["amount"]), 2)
-    expected = (
-        expected_counter_delta(job, db.get_settings())
-        if job.get("selected_pages")
-        else max(1, int(job.get("total_billable_pages") or 1))
-    )
-    return calc_proportional_refund(float(job["amount"]), expected, delta)
 
 
 class ResolveAuditReq(BaseModel):

@@ -13,9 +13,10 @@ from config import (
 )
 from logger import get_logger
 from pix_gateway import get_pix_gateway, settings_for_job
+from services.autonomy import retry_failed_refunds
 from services.maintenance import cleanup_job_files
 from services.print_worker import _trigger_print_if_unclaimed
-from services.state import _last_pix_check, resolve_runtime
+from services.state import _last_pix_check, live_state, resolve_runtime
 
 logger = get_logger(__name__)
 _closed_at_bank: Set[str] = set()
@@ -57,6 +58,7 @@ def reconcile_once() -> None:
 
     for job in db.get_jobs_by_status("AWAITING_PAYMENT"):
         stale = _age_minutes(job) >= expire_minutes
+        live_state["beat_reconcile"] = time.monotonic()
         # Última consulta obrigatória antes de expirar: quem pagou no fim do prazo imprime
         state = check_payment(job, "conciliação", 0.0 if stale else PIX_RECONCILE_INTERVAL_S - 1)
         if stale and state != "approved" and db.expire_job(job["id"]):
@@ -65,6 +67,7 @@ def reconcile_once() -> None:
     for job in db.get_jobs_by_status("EXPIRED", PIX_LATE_WINDOW_MINUTES):
         if job["id"] in _closed_at_bank:
             continue
+        live_state["beat_reconcile"] = time.monotonic()
         recent = _age_minutes(job) < PIX_LATE_FAST_MINUTES
         state = check_payment(
             job, "pagamento atrasado", PIX_LATE_CHECK_INTERVAL_S if recent else PIX_LATE_SLOW_INTERVAL_S
@@ -76,7 +79,9 @@ def reconcile_once() -> None:
 def reconcile_loop() -> None:
     while True:
         try:
+            live_state["beat_reconcile"] = time.monotonic()
             reconcile_once()
+            retry_failed_refunds()
         except Exception:
             logger.exception("Erro na conciliação Pix")
         time.sleep(PIX_RECONCILE_INTERVAL_S)

@@ -48,6 +48,10 @@ DEFAULT_SETTINGS: Dict[str, str] = {
     "max_ink_coverage_pct": "75",            # 0 = desligado
     "telegram_bot_token": "",
     "telegram_chat_id": "",
+    "partner_telegram_chat_id": "",          # avisos simples para a loja (papel, tampa)
+    "heartbeat_url": "",                     # monitor externo que avisa se o totem sumir
+    "snmp_write_community": "",              # vazio = não reinicia a impressora pela rede
+    "printer_serial": "",
 }
 
 
@@ -106,7 +110,8 @@ def init_db() -> None:
                 message TEXT DEFAULT '',
                 pix_mode TEXT DEFAULT '',
                 refund_amount REAL,
-                sent_at TEXT
+                sent_at TEXT,
+                refund_attempts INTEGER DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS maintenance_logs (
@@ -150,6 +155,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE jobs ADD COLUMN refund_amount REAL")
         if "sent_at" not in cols:
             conn.execute("ALTER TABLE jobs ADD COLUMN sent_at TEXT")
+        if "refund_attempts" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN refund_attempts INTEGER DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, updated_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_txid ON jobs(pix_txid)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at)")
@@ -224,13 +231,13 @@ def create_job(job: Dict[str, Any]) -> None:
 
 
 def recover_stuck_jobs() -> int:
-    """Trata pedidos interrompidos por queda do processo.
+    """Encaminha pedidos interrompidos por queda do processo, sem depender de ninguém.
 
-    Já enviado à impressora (sent_at): RETAINED, o contador decide sozinho.
-    Interrompido sem saber se foi enviado: PENDING_AUDIT, uma pessoa decide.
+    Já enviado à impressora: RETAINED, o contador decide.
+    Pago e nunca enviado, ou estorno pela metade: REFUND_ERROR, a repetição automática devolve.
     """
     with get_conn() as conn:
-        conn.execute(
+        sent = conn.execute(
             """
             UPDATE jobs SET status = 'RETAINED', updated_at = ?,
                 message = 'Servidor reiniciado durante a impressão — conferindo pelo contador.'
@@ -238,30 +245,15 @@ def recover_stuck_jobs() -> int:
             """,
             (now_iso(),),
         )
-        cur = conn.execute(
+        refund = conn.execute(
             """
-            UPDATE jobs
-            SET status = 'PENDING_AUDIT',
-                updated_at = ?,
-                message = CASE
-                    WHEN message = '' THEN 'Servidor reiniciado durante impressao — verificar fisicamente.'
-                    ELSE message || ' | Reinicio detectado (PENDING_AUDIT)'
-                END
-            WHERE status IN ('PAID', 'PRINTING')
+            UPDATE jobs SET status = 'REFUND_ERROR', updated_at = ?,
+                message = message || ' | Servidor reiniciado — devolução automática na fila.'
+            WHERE status IN ('PAID', 'PRINTING', 'LATE_PAYMENT_REFUND', 'REFUNDING')
             """,
             (now_iso(),),
         )
-        # Estorno que estava em andamento quando o processo caiu: volta para a fila de reenvio
-        cur_ref = conn.execute(
-            """
-            UPDATE jobs
-            SET status = 'REFUND_ERROR', updated_at = ?,
-                message = message || ' | Reinicio durante o estorno — reenviar pelo painel.'
-            WHERE status IN ('LATE_PAYMENT_REFUND', 'REFUNDING')
-            """,
-            (now_iso(),),
-        )
-        return int(cur.rowcount or 0) + int(cur_ref.rowcount or 0)
+        return int(sent.rowcount or 0) + int(refund.rowcount or 0)
 
 
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:
@@ -396,6 +388,17 @@ def count_recent_print_failures(window_minutes: int, limit: int) -> int:
             break
         failures += 1
     return failures
+
+
+def count_breaker_trips(hours: int = 24) -> int:
+    cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM maintenance_logs WHERE reason = 'FALHAS_SEGUIDAS' AND started_at >= ?",
+                (cutoff,),
+            ).fetchone()[0]
+        )
 
 
 def backup_to(path: Path) -> None:

@@ -1,5 +1,7 @@
 """Regressões de dinheiro, concorrência e segurança. Não usa impressora, banco real nem internet."""
 import io
+import socket
+import sys
 import tempfile
 import threading
 import time
@@ -13,12 +15,16 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from pypdf import PdfWriter
 
+import alerts
 import app as totem_app
 import database as db
 import pix_gateway
 import printer_io
 import security
-from services import pix_reconcile, retained, state
+import snmp_monitor as sm
+import supervisor
+from routers import admin as admin_mod
+from services import autonomy, maintenance, pix_reconcile, retained, state
 from snmp_monitor import PrinterSnapshot, read_printer_snapshot
 
 
@@ -78,6 +84,7 @@ class Base(unittest.TestCase):
         state._last_pix_check.clear()
         pix_reconcile._closed_at_bank.clear()
         retained._idle_since.clear()
+        retained._reset_tried.clear()
         self.http = TestClient(totem_app.app)  # sem "with": não inicia watchdog nem túnel
         self.admin = {"X-Admin-Pin": "1234"}
 
@@ -95,6 +102,12 @@ class Base(unittest.TestCase):
             c.execute("UPDATE jobs SET updated_at = ? WHERE id = ?", (ts, jid))
         return db.get_job(jid)
 
+    def age(self, jid, minutes, *cols):
+        ts = (datetime.now() - timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S")
+        with db.get_conn() as c:
+            for col in cols or ("updated_at",):
+                c.execute(f"UPDATE jobs SET {col} = ? WHERE id = ?", (ts, jid))
+
     def wait(self, jid, *statuses):
         end = time.monotonic() + 5
         while time.monotonic() < end:
@@ -108,7 +121,10 @@ class TestGateway(unittest.TestCase):
     def test_mp_sends_partial_amount(self):
         resp = MagicMock(status_code=201)
         resp.json.return_value = {"status": "approved"}
-        with patch.object(pix_gateway.requests, "post", return_value=resp) as post:
+        listed = MagicMock(status_code=200)
+        listed.json.return_value = []
+        with patch.object(pix_gateway.requests, "get", return_value=listed), \
+             patch.object(pix_gateway.requests, "post", return_value=resp) as post:
             out = pix_gateway.MercadoPagoPixGateway("t").refund("9", "", 4.0, "x")
         self.assertTrue(out.success)
         self.assertEqual(post.call_args.kwargs["json"], {"amount": 4.0})
@@ -116,8 +132,29 @@ class TestGateway(unittest.TestCase):
     def test_mp_rejected_refund_is_failure(self):
         resp = MagicMock(status_code=201)
         resp.json.return_value = {"status": "rejected"}
-        with patch.object(pix_gateway.requests, "post", return_value=resp):
+        with patch.object(pix_gateway.requests, "get", return_value=MagicMock(status_code=500)), \
+             patch.object(pix_gateway.requests, "post", return_value=resp):
             self.assertFalse(pix_gateway.MercadoPagoPixGateway("t").refund("9", "", 4.0, "x").success)
+
+    def test_mp_never_refunds_twice(self):
+        listed = MagicMock(status_code=200)
+        listed.json.return_value = [{"amount": 4.0, "status": "approved"}]
+        with patch.object(pix_gateway.requests, "get", return_value=listed), \
+             patch.object(pix_gateway.requests, "post") as post:
+            self.assertTrue(pix_gateway.MercadoPagoPixGateway("t").refund("9", "", 4.0, "x").success)
+        post.assert_not_called()
+
+    def test_inter_moves_past_a_refused_refund_id(self):
+        gw = pix_gateway.InterPJPixGateway.__new__(pix_gateway.InterPJPixGateway)
+        gw.cert_file = gw.key_file = Path("x")
+        refused, missing, created = MagicMock(status_code=200), MagicMock(status_code=404), MagicMock(status_code=201)
+        refused.json.return_value = {"status": "NAO_REALIZADO"}
+        created.json.return_value = {"status": "EM_PROCESSAMENTO"}
+        with patch.object(gw, "_headers", return_value={}), \
+             patch.object(pix_gateway.requests, "get", side_effect=[refused, missing]), \
+             patch.object(pix_gateway.requests, "put", return_value=created) as put:
+            self.assertTrue(gw.refund("TX", "E2E", 4.0, "x").success)
+        self.assertIn("/devolucao/DV2TX", put.call_args.args[0])
 
     def test_mp_charge_expires_soon_and_respects_minimum(self):
         resp = MagicMock(status_code=201)
@@ -201,12 +238,12 @@ class TestMoney(Base):
         again = self.http.post(url.format("a"), json={"action": "refund"}, headers=self.admin)
         self.assertEqual(again.status_code, 409)
 
-    def test_unexpected_error_goes_to_audit(self):
+    def test_unexpected_error_before_sending_refunds(self):
         self.job(status="PAID")
         (self.tmp / "j1_print.pdf").write_bytes(pdf_bytes())
         with patch("services.print_worker.print_pdf_and_audit", side_effect=KeyError("boom")):
             totem_app._execute_print_job("j1")
-        self.assertEqual(db.get_job("j1")["status"], "PENDING_AUDIT")
+        self.assertEqual((db.get_job("j1")["status"], self.gw.refunds), ("REFUNDED", [10.0]))
         self.assertFalse(state.live_state["printing_busy"])
 
     def test_restart_during_late_refund_returns_to_queue(self):
@@ -324,11 +361,11 @@ class TestAbuse(Base):
     def test_restart_mid_print_and_before_print(self):
         self.job("sent", "PRINTING", count_before=100, sent_at=db.now_iso())
         self.job("paid", "PAID")
-        with patch.object(db, "recover_stuck_jobs", wraps=db.recover_stuck_jobs):
-            totem_app.run_startup_recovery()
+        totem_app.run_startup_recovery()
         self.assertEqual(db.get_job("sent")["status"], "RETAINED")
-        self.wait("paid", "REFUNDED", "REFUND_ERROR")
-        self.assertEqual(db.get_job("paid")["status"], "REFUNDED")
+        self.age("paid", 2)
+        autonomy.retry_failed_refunds()
+        self.assertEqual((db.get_job("paid")["status"], self.gw.refunds), ("REFUNDED", [10.0]))
 
     def test_order_limit_paper_and_dark_page(self):
         def upload(raw, name="a.pdf"):
@@ -356,7 +393,6 @@ class TestAbuse(Base):
             instance_lock.acquire_instance_lock().close()
 
     def test_daily_backup_is_readable_and_rotates(self):
-        from services import maintenance
         self.job()
         folder = self.tmp / "bk"
         folder.mkdir()
@@ -369,6 +405,166 @@ class TestAbuse(Base):
         self.assertEqual(len(files), 14)
         with patch.object(db, "DB_PATH", files[-1]):
             self.assertEqual(db.get_job("j1")["amount"], 10.0)
+
+
+class TestAutonomy(Base):
+    """O que antes exigia uma pessoa e agora se resolve sozinho."""
+
+    def setUp(self):
+        super().setUp()
+        self.sent = []
+        for p in (
+            patch.object(autonomy, "_blocked_since", None), patch.object(autonomy, "_blocked_title", ""),
+            patch.object(autonomy, "_last_search", 0.0), patch.object(autonomy, "_serial_checked_ip", ""),
+            patch.object(autonomy, "_public_failures", 0),
+            patch.object(alerts, "_get_telegram_creds", return_value=("tok", "TECNICO")),
+            patch.object(alerts, "_post_telegram", lambda _t, chat, text: self.sent.append((chat, text)) or (True, "")),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+        alerts.reset_cooldowns()
+
+    def test_refund_retries_alone_and_alerts_only_if_it_persists(self):
+        self.job(status="REFUND_ERROR", refund_amount=4.0, refund_attempts=1)
+        self.gw.refund_ok = False
+        autonomy.retry_failed_refunds()
+        self.assertEqual(self.gw.refunds, [])  # ainda não deu 1 min
+        for _ in range(3):
+            self.age("j1", 61)
+            autonomy.retry_failed_refunds()
+        time.sleep(0.1)
+        self.assertEqual(len(self.sent), 1, self.sent)
+        self.gw.refund_ok = True
+        self.age("j1", 61)
+        autonomy.retry_failed_refunds()
+        self.assertEqual((db.get_job("j1")["status"], self.gw.refunds[-1]), ("REFUNDED", 4.0))
+        n = len(self.gw.refunds)
+        autonomy.retry_failed_refunds()
+        self.assertEqual(len(self.gw.refunds), n)
+
+    def _pause(self, minutes_ago, reason="FALHAS_SEGUIDAS"):
+        maintenance.set_maintenance(True, reason, db.get_settings(), 100)
+        ts = (datetime.now() - timedelta(minutes=minutes_ago)).strftime("%Y-%m-%d %H:%M:%S")
+        with db.get_conn() as c:
+            c.execute("UPDATE maintenance_logs SET started_at = ? WHERE active = 1", (ts,))
+
+    def test_breaker_resumes_alone_with_growing_pause(self):
+        self._pause(5)
+        self.assertFalse(maintenance.maybe_resume_after_breaker(True, 100))
+        self._pause(16)
+        self.assertFalse(maintenance.maybe_resume_after_breaker(False, 100))  # impressora não está pronta
+        self.assertTrue(maintenance.maybe_resume_after_breaker(True, 100))
+        self.assertEqual(db.get_setting("maintenance_mode"), "0")
+        self._pause(16)  # 2ª pausa em 24 h: agora espera 60 min
+        self.assertFalse(maintenance.maybe_resume_after_breaker(True, 100))
+
+    def test_human_maintenance_is_never_ended_automatically(self):
+        self._pause(600, "TROCA_TONER")
+        self.assertFalse(maintenance.maybe_resume_after_breaker(True, 100))
+
+    def test_store_is_told_what_to_do_and_when_it_is_fixed(self):
+        db.update_settings({"partner_telegram_chat_id": "LOJA"})
+        empty = PrinterSnapshot(online=True, status="idle", life_count=1, error_flags=["noPaper"])
+        with patch.object(autonomy, "BLOCKED_ALERT_AFTER_S", 0):
+            for _ in range(4):
+                autonomy.watch_blocked_printer(empty, False)
+            autonomy.watch_blocked_printer(snap(), False)
+        time.sleep(0.1)
+        self.assertEqual([c for c, _ in self.sent], ["LOJA", "LOJA"])
+        self.assertTrue(any("Repor papel" in t for _, t in self.sent))
+
+    def test_held_job_uses_remote_reset_then_gives_money_back(self):
+        self.job(status="RETAINED", count_before=100, count_after=102)
+        db.update_settings({"snmp_write_community": "segredo"})
+        empty = PrinterSnapshot(online=True, status="idle", life_count=102, error_flags=["noPaper"])
+        with patch.object(retained, "restart_printer", return_value=False) as reset:
+            for minutes, calls in ((5, 0), (11, 1), (12, 1)):
+                self.age("j1", minutes, "sent_at")
+                retained.resolve_retained(empty)
+                self.assertEqual(reset.call_count, calls)
+        self.assertEqual(self.gw.refunds, [])
+        self.age("j1", 121, "sent_at")
+        retained.resolve_retained(PrinterSnapshot(online=False))  # nem precisa estar ligada
+        self.wait("j1", "REFUNDED")
+        self.assertEqual(self.gw.refunds, [6.0])
+
+    def test_printer_that_changed_ip_is_found(self):
+        db.update_settings({"printer_serial": "SN1", "printer_ip": "192.168.0.5"})
+        with patch.object(autonomy, "find_printer_by_serial", return_value="192.168.0.77") as find:
+            self.assertTrue(autonomy.search_moved_printer(db.get_settings()))
+            self.assertFalse(autonomy.search_moved_printer(db.get_settings()))  # não varre a rede sem parar
+        self.assertEqual((db.get_setting("printer_ip"), find.call_count), ("192.168.0.77", 1))
+
+    def test_serial_search_over_real_udp(self):
+        def fake_printer(sock, serial):
+            data, addr = sock.recvfrom(4096)
+            oid = sm._enc_oid(sm.OID_SERIAL) + b"\x04" + sm._enc_len(len(serial)) + serial
+            pdu = sm._enc_seq(0xA2, sm._enc_int(1) + sm._enc_int(0) * 2 + sm._enc_seq(0x30, sm._enc_seq(0x30, oid)))
+            sock.sendto(sm._enc_seq(0x30, sm._enc_int(1) + sm._enc_str("public") + pdu), addr)
+
+        a, b = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+        a.bind(("127.0.0.31", 0))
+        port = a.getsockname()[1]
+        b.bind(("127.0.0.32", port))
+        for sock, serial in ((a, b"OUTRA"), (b, b"SN1")):
+            self.addCleanup(sock.close)
+            threading.Thread(target=fake_printer, args=(sock, serial), daemon=True).start()
+        self.assertEqual(sm.find_printer_by_serial("SN1", "127.0.0.9", port=port), "127.0.0.32")
+        self.assertIsNone(sm.find_printer_by_serial("SN1", "8.8.8.8", port=port))  # nunca varre a internet
+
+    def test_health_reports_frozen_loop(self):
+        self.assertEqual(self.http.get("/health").status_code, 200)
+        with patch.dict(state.live_state, {"beat_watchdog": time.monotonic() - 9999}):
+            self.assertEqual(self.http.get("/health").status_code, 503)
+
+    def test_public_url_down_alerts_once(self):
+        with patch.object(autonomy.requests, "get", return_value=MagicMock(status_code=502)):
+            for _ in range(5):
+                autonomy._heartbeat({"public_base_url": "https://x"})
+        time.sleep(0.1)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_remote_restart_endpoint(self):
+        url = "/api/admin/restart-printer"
+        self.assertEqual(self.http.post(url).status_code, 401)
+        self.assertEqual(self.http.post(url, headers=self.admin).status_code, 400)
+        db.update_settings({"snmp_write_community": "w"})
+        with patch.object(admin_mod, "restart_printer", return_value=True):
+            self.assertTrue(self.http.post(url, headers=self.admin).json()["ok"])
+        self.assertNotIn('"w"', self.http.get("/api/admin/settings", headers=self.admin).text)
+
+
+class TestSupervisor(unittest.TestCase):
+    SERVER = (
+        "import http.server,sys,time\n"
+        "n=[0]\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "  def do_GET(s):\n"
+        "    n[0]+=1\n"
+        "    if n[0]>1: time.sleep(60)\n"
+        "    s.send_response(200); s.end_headers()\n"
+        "  def log_message(*a): pass\n"
+        "http.server.HTTPServer(('127.0.0.1',int(sys.argv[1])),H).serve_forever()\n"
+    )
+
+    def test_crash_returns_exit_code(self):
+        self.assertEqual(supervisor.run_once([sys.executable, "-c", "import sys; sys.exit(7)"], "http://127.0.0.1:9", 5), 7)
+
+    def test_frozen_server_is_killed_and_port_released(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        with patch.object(supervisor, "healthy", side_effect=[True, False, False, False, False]):
+            code = supervisor.run_once([sys.executable, "-c", self.SERVER, str(port)], "http://x", 0.5)
+        self.assertEqual(code, -1)
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            with socket.socket() as s:
+                s.settimeout(0.3)
+                if s.connect_ex(("127.0.0.1", port)) != 0:
+                    return
+            time.sleep(0.1)
+        self.fail("o processo travado continuou vivo segurando a porta")
 
 
 class TestPrinter(Base):

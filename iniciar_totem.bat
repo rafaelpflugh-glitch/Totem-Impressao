@@ -18,19 +18,15 @@ echo Conferindo dependencias...
 venv\Scripts\pip install -q -r requirements.txt
 
 echo Iniciando Totem Print (Servidor + Tunel 4G)...
-venv\Scripts\python.exe app.py
+rem O supervisor reinicia o servidor se ele cair ou travar
+venv\Scripts\python.exe supervisor.py --com-navegador
 if errorlevel 3 if not errorlevel 4 goto ja_aberto
-
-:reiniciar
-echo.
-echo O servidor parou. Reiniciando em 10 segundos (feche esta janela para encerrar)...
-timeout /t 10 /nobreak >nul
-venv\Scripts\python.exe app.py --sem-navegador
-if errorlevel 3 if not errorlevel 4 goto ja_aberto
-goto reiniciar
+goto fim
 
 :ja_aberto
-echo O PrintFacil ja esta aberto em outra janela.
+echo O PrintFacil ja esta aberto neste computador.
+
+:fim
 
 echo.
 pause

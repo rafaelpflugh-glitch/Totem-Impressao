@@ -1,4 +1,5 @@
 import threading
+import time
 import uuid
 from typing import Any, Dict, Optional, Tuple
 
@@ -13,7 +14,7 @@ import pdf_tools
 import scanner_io
 import security
 import ui
-from config import MAX_PARALLEL_CONVERSIONS, MAX_PDF_PAGES, MAX_TMP_BYTES, MAX_UPLOAD_BYTES
+from config import HEALTH_STALE_S, MAX_PARALLEL_CONVERSIONS, MAX_PDF_PAGES, MAX_TMP_BYTES, MAX_UPLOAD_BYTES
 from logger import get_logger
 from pix_gateway import get_pix_gateway
 from services.maintenance import cleanup_job_files
@@ -267,8 +268,12 @@ async def pwa_share_target(
 
 
 @router.get("/health")
-def health_check() -> Dict[str, Any]:
+def health_check() -> Any:
     s = db.get_settings()
+    now = time.monotonic()
+    # Laço interno travado: responde 503 para o supervisor reiniciar o servidor
+    if any(now - live_state.get(k, now) > HEALTH_STALE_S for k in ("beat_watchdog", "beat_reconcile")):
+        return JSONResponse({"status": "travado"}, status_code=503)
     return {
         "status": "ok",
         "machine_id": s.get("machine_id"),

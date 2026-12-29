@@ -8,6 +8,7 @@ import database as db
 from config import (
     BACKUPS_DIR,
     BACKUPS_TO_KEEP,
+    BREAKER_COOLDOWN_MINUTES,
     CIRCUIT_BREAKER_FAILURES,
     CIRCUIT_BREAKER_WINDOW_MINUTES,
     CLEANUP_MIN_MINUTES,
@@ -20,27 +21,11 @@ _last_cleanup: float = 0.0
 
 
 def run_startup_recovery() -> int:
-    """Inicializa banco e marca jobs presos em PAID/PRINTING após queda como PENDING_AUDIT."""
-    from services.print_worker import refund_job
-
+    """Inicializa banco e encaminha pedidos interrompidos por queda (estorno ou conferência automática)."""
     db.init_db()
-    # Pago mas nunca enviado à impressora: o cliente já foi embora, devolve por inteiro
-    for job in db.get_jobs_by_status("PAID"):
-        if db.update_job_if_status(job["id"], "PAID", status="REFUNDING"):
-            threading.Thread(
-                target=refund_job,
-                args=(job, float(job["amount"]), "RESTART_BEFORE_PRINT", "Servidor reiniciado antes da impressão"),
-                daemon=True,
-            ).start()
     recovered = db.recover_stuck_jobs()
     if recovered:
-        logger.warning("Startup recovery marcou %d job(s) preso(s) como PENDING_AUDIT.", recovered)
-        alerts.send_alert(
-            "startup_recovery",
-            "🚨 Pedidos pagos interrompidos por reinício",
-            f"{recovered} pedido(s) aguardam decisão em /admin > Histórico (entregue ou estornar).",
-            force=True,
-        )
+        logger.warning("Reinício: %d pedido(s) interrompido(s) em tratamento automático.", recovered)
     return recovered
 
 
@@ -103,12 +88,33 @@ def trip_circuit_breaker(counter: Optional[int]) -> bool:
         return False
     set_maintenance(True, "FALHAS_SEGUIDAS", settings, counter)
     logger.error("Totem pausado: %d falhas físicas seguidas", failures)
+    trips = db.count_breaker_trips()
     alerts.send_alert(
         "circuit_breaker",
-        "🛑 Totem pausado automaticamente",
-        f"{failures} pedidos seguidos falharam na impressora. Verifique a máquina e encerre a manutenção no /admin.",
+        "🛑 Totem pausado por falhas seguidas",
+        f"{failures} pedidos seguidos falharam. Ele volta sozinho em {_breaker_cooldown(trips)} min "
+        "se a impressora estiver pronta."
+        + (" Já é a 3ª pausa em 24 h: provavelmente precisa de visita técnica." if trips >= 3 else ""),
         force=True,
     )
+    return True
+
+
+def _breaker_cooldown(trips: int) -> int:
+    return BREAKER_COOLDOWN_MINUTES[min(max(trips, 1), len(BREAKER_COOLDOWN_MINUTES)) - 1]
+
+
+def maybe_resume_after_breaker(ready: bool, counter: Optional[int]) -> bool:
+    """Encerra só a pausa automática; manutenção ligada por uma pessoa nunca é encerrada aqui."""
+    active = db.get_active_maintenance()
+    if not ready or not active or active["reason"] != "FALHAS_SEGUIDAS":
+        return False
+    started = datetime.strptime(active["started_at"], "%Y-%m-%d %H:%M:%S")
+    if (datetime.now() - started).total_seconds() < _breaker_cooldown(db.count_breaker_trips()) * 60:
+        return False
+    set_maintenance(False, "", db.get_settings(), counter)
+    logger.info("Totem retomado automaticamente após a pausa por falhas")
+    alerts.send_alert("circuit_resume", "✅ Totem voltou a atender", "Impressora pronta novamente.", force=True)
     return True
 
 

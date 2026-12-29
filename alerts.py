@@ -53,9 +53,15 @@ def send_alert(
     details: str,
     cooldown_seconds: float = 1800.0,
     force: bool = False,
+    to_store: bool = False,
 ) -> bool:
-    """Dispara alerta assíncrono no Telegram com anti-spam por event_key."""
+    """Dispara alerta assíncrono no Telegram com anti-spam por event_key.
+
+    to_store: problema que a própria loja resolve; vai para o grupo dela, se houver.
+    """
     token, chat_id = _get_telegram_creds()
+    if to_store:
+        chat_id = db.get_setting("partner_telegram_chat_id", "").strip() or chat_id
     if not token or not chat_id:
         return False
 

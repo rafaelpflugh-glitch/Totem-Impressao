@@ -8,7 +8,8 @@ import database as db
 import security
 from config import DAILY_SUMMARY_HOUR, LOW_SUPPLY_THRESHOLD_PCT, PRINTER_OFFLINE_ALERT_S
 from logger import get_logger
-from services.maintenance import _cleanup_expired_files, maybe_daily_backup
+from services.autonomy import remember_serial, search_moved_printer, send_heartbeat, watch_blocked_printer
+from services.maintenance import _cleanup_expired_files, maybe_daily_backup, maybe_resume_after_breaker
 from services.print_worker import print_lock
 from services.retained import resolve_retained, retained_jobs
 from services.state import is_maintenance_active, live_state
@@ -142,13 +143,20 @@ def snmp_watchdog_loop() -> None:
     last_error = ""
     while True:
         try:
+            live_state["beat_watchdog"] = time.monotonic()
+            send_heartbeat()
             _cleanup_expired_files()
             maybe_daily_backup()
 
             if not print_lock.locked():
                 snap = _refresh_snapshot()
                 s = db.get_settings()
+                remember_serial(snap, s)
                 held = resolve_retained(snap)
+                maybe_resume_after_breaker(
+                    not held and snap.can_accept_job and snap.status == "idle", snap.life_count
+                )
+                watch_blocked_printer(snap, is_maintenance_active(s))
                 if not held and snap.can_accept_job and snap.status == "idle" and not print_lock.locked():
                     # Com código ativo, o próprio aviso já mantém a impressora acordada
                     if s.get("require_scan_presence_code") == "1":
@@ -162,11 +170,14 @@ def snmp_watchdog_loop() -> None:
                         _printer_offline_since = time.monotonic()
                     elif time.monotonic() - _printer_offline_since >= PRINTER_OFFLINE_ALERT_S:
                         logger.warning("Impressora offline há > %ss ip=%s", int(PRINTER_OFFLINE_ALERT_S), s.get("printer_ip"))
+                        if search_moved_printer(s):
+                            continue
                         alerts.send_alert(
                             "printer_offline",
                             "🔴 Impressora offline há mais de 3 min",
-                            f"IP {s.get('printer_ip')} sem resposta SNMP ({snap.block_reason}).",
-                            cooldown_seconds=1800,
+                            "Confira se ela está ligada na tomada e com o cabo de rede encaixado.",
+                            cooldown_seconds=3600,
+                            to_store=True,
                         )
                 else:
                     _printer_offline_since = None

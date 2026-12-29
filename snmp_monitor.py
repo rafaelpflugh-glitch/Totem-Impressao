@@ -1,11 +1,15 @@
-import socket
+import ipaddress
 import random
+import socket
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 
 # --- OIDs Padrão RFC 2790 (Host-Resources) e RFC 3805 (Printer-MIB) ---
 OID_SYS_DESCR        = "1.3.6.1.2.1.1.1.0"
+OID_SERIAL           = "1.3.6.1.2.1.43.5.1.1.17.1"
+OID_PRT_RESET        = "1.3.6.1.2.1.43.5.1.1.3.1"  # 4 = powerCycleReset
 OID_SYS_UPTIME       = "1.3.6.1.2.1.1.3.0"
 OID_HR_DEV_STATUS    = "1.3.6.1.2.1.25.3.2.1.5.1"
 OID_HR_PRN_STATUS    = "1.3.6.1.2.1.25.3.5.1.1.1"
@@ -140,18 +144,24 @@ class SimpleSNMP:
         self.port = port
         self.timeout = timeout
 
-    def _request(self, pdu_tag: int, oid: str) -> Tuple[Optional[str], Any, int]:
+    def build_packet(self, pdu_tag: int, oid: str, value: bytes = b"\x05\x00") -> bytes:
         req_id = random.randint(1, 0x7FFFFFFF)
-        varbind = _enc_seq(0x30, _enc_oid(oid) + b"\x05\x00")
+        varbind = _enc_seq(0x30, _enc_oid(oid) + value)
         varbind_list = _enc_seq(0x30, varbind)
         pdu = _enc_seq(pdu_tag, _enc_int(req_id) + _enc_int(0) + _enc_int(0) + varbind_list)
-        packet = _enc_seq(0x30, _enc_int(1) + _enc_str(self.community) + pdu)
+        return _enc_seq(0x30, _enc_int(1) + _enc_str(self.community) + pdu)
+
+    def _request(self, pdu_tag: int, oid: str, value: bytes = b"\x05\x00") -> Tuple[Optional[str], Any, int]:
+        packet = self.build_packet(pdu_tag, oid, value)
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(self.timeout)
             sock.sendto(packet, (self.ip, self.port))
             resp, _ = sock.recvfrom(4096)
+        return self.parse_response(resp)
 
+    @staticmethod
+    def parse_response(resp: bytes) -> Tuple[Optional[str], Any, int]:
         _, msg_body, _ = _dec_tlv(resp, 0)
         _, _, pos = _dec_tlv(msg_body, 0)         # version
         _, _, pos = _dec_tlv(msg_body, pos)       # community
@@ -173,6 +183,10 @@ class SimpleSNMP:
         _, val, _ = self._request(0xA0, oid)
         return val
 
+    def set_int(self, oid: str, value: int) -> bool:
+        returned, _, _ = self._request(0xA3, oid, _enc_int(value))
+        return returned is not None
+
     def walk(self, base_oid: str, max_items: int = 50) -> Dict[str, Any]:
         results: Dict[str, Any] = {}
         current = base_oid
@@ -185,6 +199,52 @@ class SimpleSNMP:
             results[suffix] = val
             current = next_oid
         return results
+
+
+def restart_printer(ip: str, write_community: str) -> bool:
+    """Reinicia a impressora pela Printer-MIB (exige community de escrita habilitada nela)."""
+    try:
+        return SimpleSNMP(ip, community=write_community).set_int(OID_PRT_RESET, 4)
+    except SNMP_ERRORS:
+        return False
+
+
+def read_serial(ip: str, community: str = "public") -> str:
+    try:
+        return _as_text(SimpleSNMP(ip, community=community).get(OID_SERIAL))
+    except SNMP_ERRORS:
+        return ""
+
+
+def find_printer_by_serial(
+    serial: str, last_ip: str, community: str = "public", port: int = 161, wait_s: float = 3.0
+) -> Optional[str]:
+    """Procura a mesma impressora (nº de série) nos 254 endereços da rede em que ela estava."""
+    try:
+        net = ipaddress.ip_network(f"{last_ip}/24", strict=False)
+    except ValueError:
+        return None
+    if not serial or not net.is_private:
+        return None
+    packet = SimpleSNMP("", community=community).build_packet(0xA0, OID_SERIAL)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        for host in net.hosts():
+            try:
+                sock.sendto(packet, (str(host), port))
+            except OSError:
+                pass
+        deadline = time.monotonic() + wait_s
+        while (left := deadline - time.monotonic()) > 0:
+            sock.settimeout(left)
+            try:
+                resp, (host, _) = sock.recvfrom(4096)
+                if _as_text(SimpleSNMP.parse_response(resp)[1]) == serial:
+                    return host
+            except socket.timeout:
+                break
+            except SNMP_ERRORS:
+                continue  # endereço sem SNMP (o Windows devolve erro de porta fechada)
+    return None
 
 
 def decode_error_bits(raw: Optional[bytes]) -> List[str]:
