@@ -227,6 +227,26 @@ class TestAntiFraudAndColorPrint(unittest.TestCase):
         alone = S(online=True, status="other", life_count=301, error_flags=["serviceRequested"])
         self.assertEqual(run([first, alone, alone]), "JAM_OR_ERROR")
 
+    def test_blank_sheet_after_door_open_waits_for_last_page(self):
+        # MX611: a folha que passava na abertura sai em branco e conta (+4 num pedido de 3)
+        S = snmp_monitor.PrinterSnapshot
+        snaps = [
+            S(online=True, status="idle", life_count=300, can_accept_job=True),
+            S(online=True, status="other", life_count=301, error_flags=["doorOpen", "noToner"]),
+            S(online=True, status="printing", life_count=303),
+            S(online=True, status="printing", life_count=304),
+            S(online=True, status="idle", life_count=304, can_accept_job=True),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "doc.pdf"
+            pdf.write_bytes(b"%PDF-1.4 test")
+            with patch.object(printer_io, "read_printer_snapshot", side_effect=snaps), \
+                 patch.object(printer_io, "find_ghostscript", return_value=None), \
+                 patch.object(printer_io, "_send_raw_9100"), \
+                 patch.object(printer_io.time, "sleep"):
+                res = printer_io.print_pdf_and_audit("127.0.0.1", str(pdf), expected_pages=3)
+        self.assertEqual((res.status, res.count_after), ("SUCCESS", 304))
+
     def test_door_bounce_exhausts_accumulated_budget(self):
         # Espertinho abrindo e fechando tampa repetidamente não pode travar o totem para sempre
         with tempfile.TemporaryDirectory() as td:

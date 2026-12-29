@@ -303,6 +303,8 @@ class TestAbuse(Base):
         for _ in range(3):
             retained.resolve_retained(empty)
         self.assertEqual(self.gw.refunds, [])
+        retained.resolve_retained(PrinterSnapshot(online=True, status="printing", life_count=105))
+        self.assertEqual(db.get_job("j1")["status"], "RETAINED")  # ainda imprimindo a última
         retained.resolve_retained(snap(105))  # recolocou o papel e as folhas saíram
         self.assertEqual((db.get_job("j1")["status"], self.gw.refunds), ("COMPLETED", []))
 

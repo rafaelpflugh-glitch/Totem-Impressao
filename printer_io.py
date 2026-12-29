@@ -377,7 +377,9 @@ def print_pdf_and_audit(
         )
 
         # Regra anti-fraude: se todas as folhas esperadas ja sairam, retorna SUCCESS antes de qualquer flag
-        if delta >= expected_total:
+        # Após uma parada a folha interrompida sai em branco e também conta: espera a última sair
+        reprinting = accumulated_recovery > 0 and snap.status == "printing" and not snap.error_flags
+        if delta >= expected_total and not reprinting:
             return PrintAuditResult(
                 status="SUCCESS",
                 message=f"Impresso e auditado via {mode_used} (+{delta} pag.).",

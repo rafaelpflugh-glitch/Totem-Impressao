@@ -83,6 +83,9 @@ def resolve_retained(snap: PrinterSnapshot) -> int:
         fields = {"count_after": counter, "actual_delta": delta}
 
         if delta >= expected:
+            if snap.online and snap.status == "printing" and not timed_out:
+                pending += 1  # a folha interrompida também conta: espera a última sair
+                continue
             if db.update_job_if_status(
                 job["id"], "RETAINED", status="COMPLETED", message="Folhas restantes saíram após a parada.", **fields
             ):
