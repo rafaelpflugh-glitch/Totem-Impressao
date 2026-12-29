@@ -247,6 +247,24 @@ class TestAntiFraudAndColorPrint(unittest.TestCase):
                 res = printer_io.print_pdf_and_audit("127.0.0.1", str(pdf), expected_pages=3)
         self.assertEqual((res.status, res.count_after), ("SUCCESS", 304))
 
+    def test_paper_refill_completes_even_if_printer_is_turned_off_next(self):
+        # Bancada: repôs o papel, a última folha saiu e a impressora foi desligada em seguida
+        S = snmp_monitor.PrinterSnapshot
+        snaps = [
+            S(online=True, status="idle", life_count=300, can_accept_job=True),
+            S(online=True, status="other", life_count=301, error_flags=["noPaper", "serviceRequested"]),
+            S(online=True, status="printing", life_count=302),
+        ] + [S(online=False)] * 5
+        with tempfile.TemporaryDirectory() as td:
+            pdf = Path(td) / "doc.pdf"
+            pdf.write_bytes(b"%PDF-1.4 test")
+            with patch.object(printer_io, "read_printer_snapshot", side_effect=snaps), \
+                 patch.object(printer_io, "find_ghostscript", return_value=None), \
+                 patch.object(printer_io, "_send_raw_9100"), \
+                 patch.object(printer_io.time, "sleep"):
+                res = printer_io.print_pdf_and_audit("127.0.0.1", str(pdf), expected_pages=2)
+        self.assertEqual(res.status, "SUCCESS")
+
     def test_door_bounce_exhausts_accumulated_budget(self):
         # Espertinho abrindo e fechando tampa repetidamente não pode travar o totem para sempre
         with tempfile.TemporaryDirectory() as td:
