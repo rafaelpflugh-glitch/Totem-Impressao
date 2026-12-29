@@ -395,6 +395,9 @@ def print_pdf_and_audit(
         err_set = set(snap.error_flags or [])
         fatal_flags = err_set & FATAL_BLOCKING_FLAGS
         recoverable_flags = err_set & RECOVERABLE_FLAGS
+        if recoverable_flags:
+            # A Lexmark liga serviceRequested junto com falta de papel ou tampa aberta: não é defeito
+            fatal_flags.discard("serviceRequested")
 
         if fatal_flags:
             consecutive_fault += 1

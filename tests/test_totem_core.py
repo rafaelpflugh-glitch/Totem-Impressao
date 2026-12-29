@@ -197,6 +197,28 @@ class TestAntiFraudAndColorPrint(unittest.TestCase):
             self.assertTrue(any("Gaveta" in m for m in progress_msgs))
             self.assertTrue(any("noPaper" in f for f in alert_flags))
 
+    def test_nopaper_with_service_requested_is_not_fatal(self):
+        # Sinais reais da MX611 sem papel: serviceRequested vem junto e não pode abortar o pedido
+        S = snmp_monitor.PrinterSnapshot
+        flags = ["inputTrayEmpty", "noPaper", "offline", "serviceRequested"]
+
+        def run(snaps):
+            with tempfile.TemporaryDirectory() as td:
+                pdf = Path(td) / "doc.pdf"
+                pdf.write_bytes(b"%PDF-1.4 test")
+                with patch.object(printer_io, "read_printer_snapshot", side_effect=snaps), \
+                     patch.object(printer_io, "find_ghostscript", return_value=None), \
+                     patch.object(printer_io, "_send_raw_9100"), \
+                     patch.object(printer_io.time, "sleep"):
+                    return printer_io.print_pdf_and_audit("127.0.0.1", str(pdf), expected_pages=3).status
+
+        first = S(online=True, status="idle", life_count=300, can_accept_job=True)
+        empty = S(online=True, status="other", life_count=301, error_flags=flags)
+        self.assertEqual(run([first, empty, empty, empty, S(online=True, status="idle", life_count=303)]), "SUCCESS")
+        # Sozinho, continua sendo defeito
+        alone = S(online=True, status="other", life_count=301, error_flags=["serviceRequested"])
+        self.assertEqual(run([first, alone, alone]), "JAM_OR_ERROR")
+
     def test_door_bounce_exhausts_accumulated_budget(self):
         # Espertinho abrindo e fechando tampa repetidamente não pode travar o totem para sempre
         with tempfile.TemporaryDirectory() as td:
