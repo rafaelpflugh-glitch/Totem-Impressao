@@ -318,6 +318,37 @@ class TestAbuse(Base):
         self.wait("j1", "REFUNDED")
         self.assertEqual(self.gw.refunds, [6.0])
 
+    def test_lost_snmp_packet_is_retried_but_reset_is_sent_once(self):
+        # Um pacote UDP perdido (Wi-Fi, VPN) não pode derrubar a leitura e estornar um pedido pago
+        import socket
+        import threading
+
+        import snmp_monitor
+        server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(server.close)
+        server.bind(("127.0.0.1", 0))
+        server.settimeout(3)
+        port, seen = server.getsockname()[1], []
+
+        def drop_first() -> None:
+            while len(seen) < 2:
+                data, addr = server.recvfrom(4096)
+                seen.append(data)
+            server.sendto(seen[1], addr)
+
+        worker = threading.Thread(target=drop_first)
+        worker.start()
+        oid = snmp_monitor.OID_LIFE_COUNT
+        client = snmp_monitor.SimpleSNMP("127.0.0.1", port=port, timeout=0.4)
+        self.assertEqual(client._request(0xA0, oid)[0], oid)
+        worker.join()
+        with self.assertRaises(socket.timeout):
+            client.set_int(oid, 4)
+        server.settimeout(0.3)
+        server.recvfrom(4096)
+        with self.assertRaises(socket.timeout):
+            server.recvfrom(4096)
+
     def test_empty_queue_refunds_after_quiet_period(self):
         self.hold()
         retained.resolve_retained(snap(102))

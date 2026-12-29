@@ -137,6 +137,9 @@ def _dec_val(tag: int, raw: bytes) -> Any:
     return raw
 
 
+SNMP_READ_ATTEMPTS = 3
+
+
 class SimpleSNMP:
     def __init__(self, ip: str, community: str = "public", port: int = 161, timeout: float = 2.0):
         self.ip = ip
@@ -155,9 +158,18 @@ class SimpleSNMP:
         packet = self.build_packet(pdu_tag, oid, value)
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(self.timeout)
-            sock.sendto(packet, (self.ip, self.port))
-            resp, _ = sock.recvfrom(4096)
+            # UDP perde pacotes (Wi-Fi, VPN): repete a leitura no mesmo socket, que ainda aceita a
+            # resposta atrasada. Escrita não se repete: reiniciaria a impressora duas vezes.
+            attempts = 1 if pdu_tag == 0xA3 else SNMP_READ_ATTEMPTS
+            sock.settimeout(self.timeout if attempts == 1 else self.timeout / 2)
+            for attempt in range(1, attempts + 1):
+                sock.sendto(packet, (self.ip, self.port))
+                try:
+                    resp, _ = sock.recvfrom(4096)
+                    break
+                except socket.timeout:
+                    if attempt == attempts:
+                        raise
         return self.parse_response(resp)
 
     @staticmethod
