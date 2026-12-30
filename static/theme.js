@@ -10,7 +10,7 @@ const store = {
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.content = theme === "dark" ? "#0C1311" : "#F1F5F3";
+  if (meta) meta.content = theme === "dark" ? "#101114" : "#F4F5F7";
 }
 
 function toggleTheme() {

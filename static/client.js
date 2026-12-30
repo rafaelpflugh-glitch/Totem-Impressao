@@ -9,7 +9,8 @@ let deferredInstallPrompt = null;
 let scanMode = "XEROX";
 let uploading = false;
 let currentStep = "";
-let thumbUrl = "";
+let thumbUrls = [];
+let pdfPending = false;
 const ACTIVE_JOB_KEY = "totem_active_job_id";
 const MAX_FILE_MB = 20;
 
@@ -176,16 +177,18 @@ function fileProblem(f) {
   return "";
 }
 
-function setThumb(file) {
-  if (thumbUrl) URL.revokeObjectURL(thumbUrl);
-  thumbUrl = file && /^image\/(jpe?g|png|webp)$/i.test(file.type) ? URL.createObjectURL(file) : "";
-  $("cfgThumb").style.backgroundImage = thumbUrl ? `url("${thumbUrl}")` : "";
-  $("cfgThumb").firstElementChild.classList.toggle("hidden", Boolean(thumbUrl));
+// Fotos aparecem grandes, para a pessoa ver se escolheu a certa antes de pagar
+function setPreview(...files) {
+  thumbUrls.forEach((u) => URL.revokeObjectURL(u));
+  const drawable = files.length > 0 && files.every((f) => /^image\/(jpe?g|png|webp)$/i.test(f.type));
+  thumbUrls = drawable ? files.map((f) => URL.createObjectURL(f)) : [];
+  $("cfgPreview").replaceChildren(...thumbUrls.map((u) => Object.assign(new Image(), { src: u, alt: "" })));
+  show("cfgPreview", drawable);
+  show("cfgThumb", !drawable);
 }
 
 // Escolheu, enviou: sem botão intermediário
-async function uploadDoc() {
-  const input = $("fileDoc");
+async function uploadDoc(input) {
   const f = input.files[0];
   if (!f || uploading) return;
   text("homeErr", "");
@@ -201,7 +204,7 @@ async function uploadDoc() {
       $("uploadBar").style.width = `${Math.round(p * 100)}%`;
       if (p >= 1) text("tileDocTitle", "Preparando…");
     });
-    setThumb(f);
+    setPreview(f);
     openConfig(d);
   } catch (e) {
     showError("homeErr", e.message);
@@ -216,7 +219,7 @@ function resetDocTile() {
   $("tileDoc").classList.remove("busy");
   $("uploadBar").style.width = "0";
   text("tileDocTitle", "Imprimir arquivo");
-  text("tileDocSub", "PDF, foto, boleto ou comprovante");
+  text("tileDocSub", "Boleto, currículo, comprovante, foto");
 }
 
 function onIdPick(inputId, slotId) {
@@ -243,7 +246,7 @@ async function uploadId() {
     const d = await postFiles("/api/jobs/upload-id", { front, back }, (p) => {
       text("btnUploadId", p >= 1 ? "Montando a folha…" : `Enviando ${Math.round(p * 100)}%`);
     });
-    setThumb(front);
+    setPreview(front, back);
     openConfig(d);
   });
 }
@@ -310,7 +313,7 @@ async function runScan(append) {
       adf_duplex: source === "Feeder" && $("scanAdfDuplex").checked,
       job_id: append && currentJob ? currentJob.id : null,
     });
-    setThumb(null);
+    setPreview();
     currentJob = d;
     persistActiveJob(d.id);
     if (source === "Platen") {
@@ -331,7 +334,8 @@ function openConfig(job) {
   const scanOnly = job.job_type === "SCAN_PDF";
   const color = !scanOnly && Boolean(publicStatus.supports_color);
   text("cfgFilename", job.filename);
-  text("cfgOrigInfo", pages(job.orig_pages));
+  // Avisa antes de pagar: quem manda foto colorida espera cor
+  text("cfgOrigInfo", pages(job.orig_pages) + (scanOnly || color ? "" : " · sai em preto e branco"));
   $("cfgRange").value = job.page_range || "";
   setRadio("cfgPages", job.page_range ? "some" : "all");
   show("rangeInputWrap", Boolean(job.page_range));
@@ -430,6 +434,7 @@ function openPixStep(d) {
   $("pixQrBox").open = window.innerWidth >= 700; // no computador, ler o QR é mais fácil que colar
   const isMock = (d.pix_mode || "").toUpperCase() === "MOCK";
   show("btnMockPay", isMock);
+  $("pixWaitText").className = `note ${isMock ? "warn" : "plain"}`;
   text("pixWaitText", isMock ? "Modo teste: nenhum dinheiro é cobrado." : "Assim que o banco confirmar, começa sozinho.");
   showOnly("stepPix");
   startCountdown(Number(d.pix_expires_in));
@@ -557,15 +562,39 @@ function renderJobStatus(d) {
   const code = String(d.id || "").slice(0, 4).toUpperCase();
   const help = v.done || v.help;
   const wa = help ? buildWhatsappHelpUrl(publicStatus.support_whatsapp, code) : "";
+  text("stSummary", `${pages(d.total_billable_pages)} · ${brl(d.amount)}`);
+  show("stSummary", d.status === "COMPLETED");
   text("stOrderCode", `Código do pedido: ${code}`);
   show("stOrderCode", Boolean(help));
   show("btnSupportWa", Boolean(wa));
   if (wa) $("btnSupportWa").href = wa;
   show("btnDownloadPdf", Boolean(v.download));
+  $("btnDownloadPdf").onclick = () => { pdfPending = false; };
   if (v.download) $("btnDownloadPdf").href = `/api/jobs/${d.id}/download?token=${encodeURIComponent(d.download_token || "")}`;
   show("btnNewPrint", Boolean(v.done));
+  show("btnFinish", Boolean(v.done));
+  $("btnFinish").classList.toggle("secondary", Boolean(v.download)); // o destaque é do "Baixar PDF"
+  pdfPending = Boolean(v.download);
   if (v.done) { stopPolling(); clearActiveJob(); }
   return true;
+}
+
+// O navegador só fecha a página sozinho em alguns casos (app instalado); nos outros fica a despedida
+function finishApp() {
+  if (pdfPending && !confirm("Já baixou o PDF? Depois de encerrar, ele não abre mais por aqui.")) return;
+  stopPolling();
+  currentJob = null;
+  pdfPending = false;
+  clearActiveJob();
+  setPreview();
+  try { sessionStorage.removeItem("totem_admin_pin"); } catch (_) {}
+  $("stVisual").innerHTML = VISUALS.ok;
+  text("stTitle", "Obrigado!");
+  text("stMsg", "Já pode fechar esta página.");
+  for (const id of ["stSummary", "btnDownloadPdf", "btnSupportWa", "btnFinish"]) show(id, false);
+  show("stepper", false);
+  focusTitle($("stepStatus"));
+  window.close();
 }
 
 function buildWhatsappHelpUrl(rawSupport, code) {
@@ -633,7 +662,7 @@ function resetFlow() {
   stopPolling();
   currentJob = null;
   clearActiveJob();
-  setThumb(null);
+  setPreview();
   for (const [input, slot] of [["fileFront", "dzFront"], ["fileBack", "dzBack"]]) {
     $(input).value = "";
     onIdPick(input, slot);

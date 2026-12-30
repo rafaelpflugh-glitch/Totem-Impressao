@@ -259,7 +259,7 @@ def print_pdf_and_audit(
     snap_before = read_printer_snapshot(ip=ip, community=community)
     # Se acabou de sair um job da fila e a máquina ainda está encerrando/aquecendo, aguarda até 15s
     if not snap_before.can_accept_job and snap_before.online and snap_before.status in ("printing", "warmup") and not snap_before.error_flags:
-        _emit_progress("Aguardando impressora finalizar tarefa anterior...")
+        _emit_progress("Esperando terminar a impressão anterior...")
         wait_until = time.monotonic() + 15.0
         while time.monotonic() < wait_until and not snap_before.can_accept_job:
             time.sleep(POLL_INTERVAL_SECONDS)
@@ -287,7 +287,7 @@ def print_pdf_and_audit(
     tmp_ps: Optional[Path] = None
     mode_used = f"PostScript 600DPI {color_label} (Ghostscript)"
 
-    _emit_progress("Preparando e enviando arquivo para a impressora...")
+    _emit_progress("Enviando o seu arquivo para a impressora...")
     try:
         if find_ghostscript():
             fd, ps_name = tempfile.mkstemp(prefix=f"totem_{job_id}_", suffix=".ps", dir=src_pdf.parent)
@@ -348,7 +348,7 @@ def print_pdf_and_audit(
     consecutive_offline = 0
     consecutive_fault = 0
 
-    _emit_progress("Arquivo recebido pela impressora — iniciando impressão...")
+    _emit_progress("A impressora recebeu o arquivo. Já vai começar.")
 
     while time.monotonic() < deadline:
         time.sleep(POLL_INTERVAL_SECONDS)
@@ -470,7 +470,7 @@ def print_pdf_and_audit(
         if snap.status == "warmup":
             seen_busy_or_delta = True
             idle_stable_since = None
-            _emit_progress("Aquecendo / calibrando impressora...")
+            _emit_progress("Preparando a impressora. Leva alguns segundos.")
             if warmup_extension_used < MAX_WARMUP_EXTENSION_SECONDS:
                 ext = min(max(dt, POLL_INTERVAL_SECONDS), MAX_WARMUP_EXTENSION_SECONDS - warmup_extension_used)
                 warmup_extension_used += ext
@@ -490,7 +490,7 @@ def print_pdf_and_audit(
         if seen_busy_or_delta:
             if idle_stable_since is None:
                 idle_stable_since = tick_now
-                _emit_progress("Finalizando e conferindo contador da impressora...")
+                _emit_progress("Quase pronto, conferindo as folhas...")
             elif tick_now - idle_stable_since >= IDLE_SETTLE_SECONDS:
                 break
 

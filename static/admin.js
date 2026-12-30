@@ -266,7 +266,7 @@ async function probePrinterIp() {
       .join(" • ");
     const colorTag = d.is_color ? "COLORIDA detectada!" : "Monocromática (P&B)";
     document.getElementById("sSupportsColor").value = d.is_color ? "1" : "0";
-    out.style.color = "var(--brand-text)";
+    out.style.color = "var(--ok-text)";
     out.textContent = `OK! ${d.model || ip} | ${colorTag} | Contador: ${d.life_count ?? "-"} | ${supList || "Sem leitura de suprimentos"}`;
     showToast(d.is_color ? "Impressora COLORIDA detectada! Toque em Salvar." : "Impressora detectada! Toque em Salvar.");
   } catch (e) {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="theme-color" id="metaThemeColor" content="#F1F5F3" />
+  <meta name="theme-color" id="metaThemeColor" content="#F4F5F7" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-title" content="PrintFácil" />
   <meta name="mobile-web-app-capable" content="yes" />
@@ -22,6 +22,7 @@
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M4 16a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h10a1 1 0 0 1 1 1"/></symbol>
   <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 7v7M9 11.5l3 3 3-3"/></symbol>
   <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 8a2 2 0 0 1 2-2h2l2-3h6l2 3h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.5"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 6"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
   <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m7.5 12.5 3 3 6-6.5"/></symbol>
   <symbol id="i-warn" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 7v6M12 16.5v.01"/></symbol>
@@ -59,9 +60,16 @@
         <span id="statusBadge" class="pill ok"><span class="dot"></span>Pronta</span>
       </div>
       <div class="tile main" id="tileDoc">
-        <input id="fileDoc" type="file" aria-label="Imprimir arquivo: escolher PDF ou foto" accept=".pdf,image/*,.webp,.heic,.heif" onchange="uploadDoc()" />
-        <svg class="i sheet" aria-hidden="true"><use href="#i-file"/></svg>
-        <span><strong id="tileDocTitle" aria-live="polite">Imprimir arquivo</strong><span id="tileDocSub">PDF, foto, boleto ou comprovante</span><span id="priceDoc"></span></span>
+        <strong id="tileDocTitle" aria-live="polite">Imprimir arquivo</strong>
+        <span id="tileDocSub">Boleto, currículo, comprovante, foto</span>
+        <!-- Dois campos: com PDF e foto no mesmo, o Android só oferece câmera e galeria -->
+        <div class="picks" id="tilePicks">
+          <div class="pick"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span aria-hidden="true">PDF</span>
+            <input id="fileDoc" type="file" aria-label="Imprimir um PDF" accept="application/pdf,.pdf" onchange="uploadDoc(this)" /></div>
+          <div class="pick"><svg class="i" aria-hidden="true"><use href="#i-image"/></svg><span aria-hidden="true">Foto</span>
+            <input id="filePhoto" type="file" aria-label="Imprimir uma foto" accept="image/*,.webp,.heic,.heif" onchange="uploadDoc(this)" /></div>
+        </div>
+        <span id="priceDoc" class="num"></span>
         <i class="bar" id="uploadBar"></i>
       </div>
       <button type="button" class="tile" onclick="setTab('id')">
@@ -148,6 +156,7 @@
 
   <section id="stepConfig" class="card stack hidden">
     <button type="button" class="back" onclick="resetFlow()"><svg class="i"><use href="#i-back"/></svg>Trocar</button>
+    <div class="preview hidden" id="cfgPreview" aria-hidden="true"></div>
     <div class="file-line">
       <div class="thumb" id="cfgThumb" aria-hidden="true"><svg class="i"><use href="#i-file"/></svg></div>
       <div class="grow">
@@ -232,10 +241,12 @@
       <div id="stVisual"></div>
       <h2 id="stTitle" tabindex="-1"></h2>
       <p id="stMsg" class="muted"></p>
+      <p id="stSummary" class="num hidden"></p>
       <p id="stOrderCode" class="small muted hidden"></p>
     </div>
     <a id="btnDownloadPdf" class="btn big wide hidden" href="#" download>Baixar PDF</a>
     <a id="btnSupportWa" class="btn secondary wide hidden" href="#" target="_blank" rel="noopener">Pedir ajuda no WhatsApp</a>
+    <button id="btnFinish" class="btn big wide hidden" onclick="finishApp()">Encerrar</button>
     <button id="btnNewPrint" class="btn secondary wide hidden" onclick="resetFlow()">Fazer outro pedido</button>
   </section>
 </main>
