@@ -577,6 +577,20 @@ class TestAutonomy(Base):
             self.assertFalse(autonomy.search_moved_printer(db.get_settings()))  # não varre a rede sem parar
         self.assertEqual((db.get_setting("printer_ip"), find.call_count), ("192.168.0.77", 1))
 
+    def test_swapped_printer_does_not_count_as_sheets_without_order(self):
+        db.update_settings({"printer_serial": "", "last_audited_counter": 500})
+        on, off = PrinterSnapshot(online=True, status="idle", life_count=500), PrinterSnapshot(online=False)
+        with patch.object(autonomy, "read_serial", return_value="SN1") as read:
+            autonomy.remember_serial(on, db.get_settings())
+            self.assertEqual(db.get_setting("last_audited_counter"), "500")  # primeira leitura não perde o contador
+            autonomy.remember_serial(off, db.get_settings())
+            autonomy.remember_serial(on, db.get_settings())
+            self.assertEqual(db.get_setting("last_audited_counter"), "500")  # só desligou e ligou
+            read.return_value = "SN2"
+            autonomy.remember_serial(off, db.get_settings())
+            autonomy.remember_serial(on, db.get_settings())
+        self.assertEqual((db.get_setting("printer_serial"), db.get_setting("last_audited_counter")), ("SN2", ""))
+
     def test_serial_search_over_real_udp(self):
         def fake_printer(sock, serial):
             data, addr = sock.recvfrom(4096)

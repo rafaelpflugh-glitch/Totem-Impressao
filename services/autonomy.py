@@ -98,13 +98,21 @@ def watch_blocked_printer(snap: PrinterSnapshot, maintenance: bool) -> None:
 def remember_serial(snap: PrinterSnapshot, settings: Dict[str, str]) -> None:
     global _serial_checked_ip
     ip = settings.get("printer_ip", "").strip()
-    if not snap.online or ip == _serial_checked_ip:
+    if not snap.online:
+        _serial_checked_ip = ""  # pode voltar outra impressora no mesmo IP
+        return
+    if ip == _serial_checked_ip:
         return
     serial = read_serial(ip, settings.get("snmp_community", "public") or "public")
     if serial:
         _serial_checked_ip = ip
-        if serial != settings.get("printer_serial"):
-            db.update_settings({"printer_serial": serial})
+        old = settings.get("printer_serial")
+        if serial != old:
+            changed = {"printer_serial": serial}
+            if old:
+                # Outra impressora, outro contador: a diferença não são folhas impressas
+                changed["last_audited_counter"] = ""
+            db.update_settings(changed)
 
 
 def search_moved_printer(settings: Dict[str, str]) -> bool:
