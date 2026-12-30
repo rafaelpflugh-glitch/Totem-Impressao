@@ -138,6 +138,8 @@ def _dec_val(tag: int, raw: bytes) -> Any:
 
 
 SNMP_READ_ATTEMPTS = 3
+SNMP_BULK_SIZE = 10
+_bulk_support: Dict[str, bool] = {}  # por IP; ausente = ainda não se sabe
 
 
 class SimpleSNMP:
@@ -147,16 +149,17 @@ class SimpleSNMP:
         self.port = port
         self.timeout = timeout
 
-    def build_packet(self, pdu_tag: int, oid: str, value: bytes = b"\x05\x00") -> bytes:
+    def build_packet(self, pdu_tag: int, oid: str, value: bytes = b"\x05\x00", bulk_size: int = 0) -> bytes:
         req_id = random.randint(1, 0x7FFFFFFF)
         varbind = _enc_seq(0x30, _enc_oid(oid) + value)
         varbind_list = _enc_seq(0x30, varbind)
-        pdu = _enc_seq(pdu_tag, _enc_int(req_id) + _enc_int(0) + _enc_int(0) + varbind_list)
+        pdu = _enc_seq(pdu_tag, _enc_int(req_id) + _enc_int(0) + _enc_int(bulk_size) + varbind_list)
         return _enc_seq(0x30, _enc_int(1) + _enc_str(self.community) + pdu)
 
     def _request(self, pdu_tag: int, oid: str, value: bytes = b"\x05\x00") -> Tuple[Optional[str], Any, int]:
-        packet = self.build_packet(pdu_tag, oid, value)
+        return self.parse_response(self._exchange(pdu_tag, self.build_packet(pdu_tag, oid, value)))
 
+    def _exchange(self, pdu_tag: int, packet: bytes) -> bytes:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             # UDP perde pacotes (Wi-Fi, VPN): repete a leitura no mesmo socket, que ainda aceita a
             # resposta atrasada. Escrita não se repete: reiniciaria a impressora duas vezes.
@@ -165,15 +168,19 @@ class SimpleSNMP:
             for attempt in range(1, attempts + 1):
                 sock.sendto(packet, (self.ip, self.port))
                 try:
-                    resp, _ = sock.recvfrom(4096)
-                    break
+                    return sock.recvfrom(8192)[0]
                 except socket.timeout:
                     if attempt == attempts:
                         raise
-        return self.parse_response(resp)
+        raise socket.timeout("sem resposta")
+
+    @classmethod
+    def parse_response(cls, resp: bytes) -> Tuple[Optional[str], Any, int]:
+        varbinds = cls.parse_varbinds(resp)
+        return varbinds[0] if varbinds else (None, None, 0x05)
 
     @staticmethod
-    def parse_response(resp: bytes) -> Tuple[Optional[str], Any, int]:
+    def parse_varbinds(resp: bytes) -> List[Tuple[str, Any, int]]:
         _, msg_body, _ = _dec_tlv(resp, 0)
         _, _, pos = _dec_tlv(msg_body, 0)         # version
         _, _, pos = _dec_tlv(msg_body, pos)       # community
@@ -183,13 +190,17 @@ class SimpleSNMP:
         _, err_raw, p = _dec_tlv(pdu_body, p)     # error_status
         _, _, p = _dec_tlv(pdu_body, p)           # error_index
         if int.from_bytes(err_raw, "big", signed=True) != 0:
-            return None, None, 0x05
+            return []
 
         _, vbl_body, _ = _dec_tlv(pdu_body, p)
-        _, vb_body, _ = _dec_tlv(vbl_body, 0)
-        _, oid_raw, vp = _dec_tlv(vb_body, 0)
-        val_tag, val_raw, _ = _dec_tlv(vb_body, vp)
-        return _dec_oid(oid_raw), _dec_val(val_tag, val_raw), val_tag
+        out: List[Tuple[str, Any, int]] = []
+        pos = 0
+        while pos < len(vbl_body):
+            _, vb_body, pos = _dec_tlv(vbl_body, pos)
+            _, oid_raw, vp = _dec_tlv(vb_body, 0)
+            val_tag, val_raw, _ = _dec_tlv(vb_body, vp)
+            out.append((_dec_oid(oid_raw), _dec_val(val_tag, val_raw), val_tag))
+        return out
 
     def get(self, oid: str) -> Any:
         _, val, _ = self._request(0xA0, oid)
@@ -200,6 +211,37 @@ class SimpleSNMP:
         return returned is not None
 
     def walk(self, base_oid: str, max_items: int = 50) -> Dict[str, Any]:
+        """Lê a tabela em blocos (GetBulk): pela VPN, cada pergunta custa uma ida e volta pela internet."""
+        if _bulk_support.get(self.ip) is False:
+            return self._walk_next(base_oid, max_items)
+        try:
+            results = self._walk_bulk(base_oid, max_items)
+            _bulk_support[self.ip] = True
+        except SNMP_ERRORS as exc:
+            if isinstance(exc, socket.timeout) and _bulk_support.get(self.ip):
+                raise  # já aceitou blocos antes: foi a rede que caiu
+            results = self._walk_next(base_oid, max_items)
+            _bulk_support[self.ip] = False
+        return results
+
+    def _walk_bulk(self, base_oid: str, max_items: int) -> Dict[str, Any]:
+        results: Dict[str, Any] = {}
+        current = base_oid
+        prefix = base_oid + "."
+        while len(results) < max_items:
+            varbinds = self.parse_varbinds(
+                self._exchange(0xA5, self.build_packet(0xA5, current, bulk_size=SNMP_BULK_SIZE))
+            )
+            if not varbinds or varbinds[0][2] in (0x80, 0x81):
+                raise ValueError("GetBulk recusado")
+            for oid, val, tag in varbinds:
+                if tag == 0x82 or not oid.startswith(prefix) or oid[len(prefix):] in results:
+                    return results
+                results[oid[len(prefix):]] = val
+                current = oid
+        return results
+
+    def _walk_next(self, base_oid: str, max_items: int) -> Dict[str, Any]:
         results: Dict[str, Any] = {}
         current = base_oid
         prefix = base_oid + "."

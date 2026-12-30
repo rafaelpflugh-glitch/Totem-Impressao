@@ -367,6 +367,59 @@ class TestAbuse(Base):
             send(2_000_000, 10**9)  # passou do teto
         self.assertLess(len(self.sock.got), 1_000_000)
 
+    def test_scanner_uses_only_the_path_the_printer_returns(self):
+        # Pela VPN, o servidor não alcança o IP que a impressora tem na rede da loja
+        import scanner_io
+        page = MagicMock(status_code=200, content=b"jpeg")
+        for loc in ("http://192.168.50.10/eSCL/ScanJobs/7", "/eSCL/ScanJobs/7", "http://mx611.local:80/eSCL/ScanJobs/7/"):
+            started = MagicMock(status_code=201, headers={"Location": loc})
+            with patch.object(scanner_io.requests, "post", return_value=started), \
+                 patch.object(scanner_io.requests, "get", return_value=page) as get, \
+                 patch.object(scanner_io.requests, "delete") as delete:
+                scanner_io.scan_from_escl("10.8.0.11", source="Platen")
+            self.assertEqual(get.call_args[0][0], "http://10.8.0.11/eSCL/ScanJobs/7/NextDocument")
+            self.assertEqual(delete.call_args[0][0], "http://10.8.0.11/eSCL/ScanJobs/7")
+
+    def test_tables_are_read_in_blocks_with_fallback(self):
+        base = sm.OID_SUPPLY_LVL_BASE
+        rows = {f"{base}.{i}": i * 10 for i in range(1, 14)}
+        rows["1.3.6.1.2.1.43.99.1"] = 5  # tabela seguinte: não pode entrar no resultado
+        keys = sorted(rows, key=lambda o: [int(x) for x in o.split(".")])
+
+        def agent(accepts_bulk, asked):
+            def exchange(client, tag, packet):
+                asked.append(tag)
+                if tag == 0xA5 and accepts_bulk != "sim":
+                    if accepts_bulk == "calada":
+                        raise socket.timeout()
+                    return packet_with([], error=5)
+                oid = sm.SimpleSNMP.parse_varbinds(packet)[0][0]
+                after = [k for k in keys if [int(x) for x in k.split(".")] > [int(x) for x in oid.split(".")]]
+                return packet_with([(k, rows[k]) for k in after[: sm.SNMP_BULK_SIZE if tag == 0xA5 else 1]])
+            return exchange
+
+        def packet_with(binds, error=0):
+            body = b"".join(sm._enc_seq(0x30, sm._enc_oid(o) + sm._enc_int(v)) for o, v in binds)
+            pdu = sm._enc_int(1) + sm._enc_int(error) + sm._enc_int(0) + sm._enc_seq(0x30, body)
+            return sm._enc_seq(0x30, sm._enc_int(1) + sm._enc_str("public") + sm._enc_seq(0xA2, pdu))
+
+        expected = {str(i): i * 10 for i in range(1, 14)}
+        for accepts, first, later in (("sim", 2, 2), ("recusa", 15, 14), ("calada", 15, 14)):
+            asked = []
+            with patch.dict(sm._bulk_support, clear=True), patch.object(sm.SimpleSNMP, "_exchange", agent(accepts, asked)):
+                client = sm.SimpleSNMP("10.8.0.11")
+                self.assertEqual(client.walk(base), expected)
+                self.assertEqual(len(asked), first, accepts)
+                self.assertEqual(client.walk(base), expected)
+                self.assertEqual(len(asked) - first, later, accepts)
+
+        # Já leu em blocos: queda da rede não pode rebaixar a impressora para o jeito lento
+        with patch.dict(sm._bulk_support, {"10.8.0.11": True}, clear=True), \
+             patch.object(sm.SimpleSNMP, "_exchange", side_effect=socket.timeout):
+            with self.assertRaises(socket.timeout):
+                sm.SimpleSNMP("10.8.0.11").walk(base)
+            self.assertTrue(sm._bulk_support["10.8.0.11"])
+
     def test_lost_snmp_packet_is_retried_but_reset_is_sent_once(self):
         # Um pacote UDP perdido (Wi-Fi, VPN) não pode derrubar a leitura e estornar um pedido pago
         import socket

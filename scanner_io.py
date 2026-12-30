@@ -3,7 +3,7 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from PIL import Image, ImageOps
@@ -225,7 +225,8 @@ def scan_from_escl(
             status_code=502,
             code="MISSING_LOCATION",
         )
-    job_url = urljoin(f"{base_url}/", loc).rstrip("/")
+    # Só o caminho: pela VPN, o endereço que a impressora conhece (rede da loja) não existe no servidor
+    job_url = base_url + urlsplit(urljoin(f"{base_url}/", loc)).path.rstrip("/")
 
     pages: List[bytes] = []
     deadline = time.monotonic() + timeout_seconds
